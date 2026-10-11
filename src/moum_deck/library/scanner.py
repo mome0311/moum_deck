@@ -1,0 +1,205 @@
+"""Folder scan -> tag read -> library upsert (F-14). Tag-only (uses mutagen, not a full
+decode) so scanning a few thousand tracks stays fast; BPM/key/waveform analysis is a
+separate, heavier pass (see analysis_pipeline.py) run lazily per track.
+"""
+from __future__ import annotations
+
+import logging
+import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..audio.decode import SUPPORTED_EXTENSIONS
+from .db import LibraryStore
+from .tags import TAG_SCHEMA_VERSION, read_tags as _read_tags
+
+logger = logging.getLogger(__name__)
+
+_META_KEY = "tag_schema"
+
+
+@dataclass
+class ScanResult:
+    added_or_updated: list[Path] = field(default_factory=list)
+    skipped_unsupported: list[Path] = field(default_factory=list)
+    failed: list[tuple[Path, str]] = field(default_factory=list)
+    cancelled: bool = False
+
+
+def needs_retag(store: LibraryStore) -> bool:
+    """True when this store has rows that were last tag-read by an older tag reader."""
+    try:
+        stale = int(store.get_meta(_META_KEY, "0") or 0) < TAG_SCHEMA_VERSION
+    except ValueError:
+        stale = True
+    return stale and not store.is_empty()
+
+
+@dataclass
+class RetagResult:
+    updated: int = 0
+    missing: int = 0
+    failed: int = 0
+    cancelled: bool = False
+    added_or_updated: list = field(default_factory=list)   # unused; keeps the job summary generic
+
+
+def retag_store(store: LibraryStore, store_root: Path | None,
+                progress: Callable[[int, int, str], None] | None = None,
+                should_cancel: Callable[[], bool] | None = None,
+                yield_sec: float = 0.0) -> RetagResult:
+    """Re-read the tags of every track already in `store` (one-time upgrade after
+    TAG_SCHEMA_VERSION changed; rescans skip unchanged files by mtime, so they would never
+    pick the new fields up). Only tag fields are written - BPM, key, rating, comment, cues
+    and playlists stay. Files not reachable right now (unplugged drive, moved folder) count
+    as `missing` and are left untouched. The store is marked up to date only if the run
+    was not cancelled."""
+    result = RetagResult()
+    tracks = store.search()
+    total = len(tracks)
+    if progress is not None:
+        progress(0, total, "")
+    for done, track in enumerate(tracks, start=1):
+        if should_cancel is not None and should_cancel():
+            result.cancelled = True
+            break
+        path = Path(track.rel_path) if store_root is None else Path(store_root) / track.rel_path
+        try:
+            if not path.is_file():
+                result.missing += 1
+            else:
+                fresh = _read_tags(path)
+                store.update_track_fields(
+                    track.id, title=fresh.title, artist=fresh.artist, album=fresh.album,
+                    genre=fresh.genre, year=fresh.year, has_artwork=int(fresh.has_artwork),
+                    track_number=fresh.track_number, disc_number=fresh.disc_number)
+                if not track.file_added_at and fresh.file_added_at:   # keep an iTunes date
+                    store.update_track_fields(track.id, file_added_at=fresh.file_added_at)
+                result.updated += 1
+                if yield_sec:
+                    time.sleep(yield_sec)
+        except Exception:  # noqa: BLE001 - one bad file must not abort the pass
+            logger.debug("retag failed for %s", path.name, exc_info=True)
+            result.failed += 1
+        if progress is not None:
+            progress(done, total, path.name)
+    if not result.cancelled:
+        store.set_meta(_META_KEY, str(TAG_SCHEMA_VERSION))
+    return result
+
+
+# Folders nobody keeps music in, that show up on USB sticks / system drives and hold copies of
+# deleted or system-made audio files (recycle bin, macOS metadata ...).
+_SKIP_DIRS = {"$recycle.bin", "system volume information", ".trashes", ".spotlight-v100", ".fseventsd",
+              "__macosx", ".trash", ".temporaryitems", "found.000"}
+
+
+def is_junk_file(name: str) -> bool:
+    """macOS "AppleDouble" sidecars (`._song.mp3`, written next to every file copied from a Mac
+    to a FAT / exFAT stick) carry a music extension but are not audio."""
+    return name.startswith("._")
+
+
+def iter_files(root: Path):
+    """Every file under `root` (files only), without following symlinks / junctions - a link
+    pointing back up the tree must not loop - and without descending into recycle-bin / system
+    folders. Unreadable folders are skipped silently."""
+    stack = [str(root)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if (entry.name.lower() not in _SKIP_DIRS and not entry.is_symlink()
+                            and not _is_junction(entry)):
+                        stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=True):     # a symlink to a single file is fine
+                    yield Path(entry.path)
+            except OSError:
+                continue
+
+
+def _is_junction(entry: os.DirEntry) -> bool:
+    is_junction = getattr(entry, "is_junction", None)
+    try:
+        return bool(is_junction()) if is_junction is not None else False
+    except OSError:
+        return False
+
+
+def scan_folder(store: LibraryStore, root: Path, store_root: Path | None,
+                progress: Callable[[int, int, str], None] | None = None,
+                should_cancel: Callable[[], bool] | None = None,
+                yield_sec: float = 0.0) -> ScanResult:
+    """Scan `root` and upsert tracks into `store`.
+
+    `store_root=None` means the local (non-portable) store: `rel_path` is stored as the
+    full absolute path, since local tracks are not expected to move to another machine.
+    A concrete `store_root` (a USB volume's mountpoint) makes `rel_path` relative to it,
+    so the USB store's cue points/loops/grid/playlists resolve correctly no matter which
+    drive letter/mount point the OS assigns the drive on a different PC (F-16).
+
+    `progress(done, total, current_name)` is called once with (0, total, "") after the
+    files have been counted, then after every supported file (read or skipped as
+    unchanged). `should_cancel()` is polled between files; when it returns True the scan
+    stops early and `result.cancelled` is set (rows already written are kept).
+    `yield_sec` sleeps that long after each file actually read, so a background scan
+    leaves CPU/GIL to the audio thread.
+    """
+    result = ScanResult()
+    root = Path(root)
+    # A rescan of an already-scanned library otherwise re-reads every file's tags (two
+    # mutagen.File() calls each, one for tags + one for artwork detection) even when
+    # nothing changed - for a large collection that's most of the scan's cost. Skip
+    # files whose mtime matches what was recorded last time they were actually read.
+    known_mtimes = store.get_scan_mtimes()
+    # rows written by this scan are read with the current tag reader: a store that was empty
+    # needs no one-time retag pass later
+    fresh_store = store.is_empty()
+
+    # Pass 1: count (cheap - no tag reads) so the UI can show a determinate gauge.
+    supported: list[Path] = []
+    for path in iter_files(root):
+        if should_cancel is not None and should_cancel():
+            result.cancelled = True
+            return result
+        if path.suffix.lower() not in SUPPORTED_EXTENSIONS or is_junk_file(path.name):
+            result.skipped_unsupported.append(path)
+            continue
+        supported.append(path)
+    supported.sort()
+    total = len(supported)
+    if progress is not None:
+        progress(0, total, "")
+
+    for done, path in enumerate(supported, start=1):
+        if should_cancel is not None and should_cancel():
+            result.cancelled = True
+            break
+        try:
+            rel_path = str(path.relative_to(store_root)) if store_root is not None else str(path)
+            mtime = path.stat().st_mtime
+            if known_mtimes.get(rel_path) != mtime:
+                track = _read_tags(path)
+                track.rel_path = rel_path
+                store.upsert_track(track)
+                store.set_scan_mtime(rel_path, mtime)
+                result.added_or_updated.append(path)
+                if yield_sec:
+                    time.sleep(yield_sec)
+        except Exception as exc:  # noqa: BLE001 - one bad file must not abort the scan
+            result.failed.append((path, str(exc)))
+        if progress is not None:
+            progress(done, total, path.name)
+
+    if fresh_store and not result.cancelled:
+        store.set_meta(_META_KEY, str(TAG_SCHEMA_VERSION))
+
+    return result

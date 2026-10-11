@@ -1,0 +1,46 @@
+This project's Traktor Kontrol S2 MK3 output-report byte offsets and LED palette
+values (see moum_deck/controllers/s2mk3.py: OUTPUT_REPORT_ID, LED_BYTE_PLAY,
+LED_BYTE_CUE, LED_BYTE_SYNC, LED_BYTE_KEYLOCK, LED_PAD_BASE, LED_COLORS) were
+determined by cross-referencing the following open-source, community-maintained
+Mixxx controller mapping, and verified against real S2 MK3 hardware (2026-09-26).
+
+Since 2026-09-29 the S2 MK3 *input* layout used for the factory mapping
+(moum_deck/controllers/s2mk3.py: _S2_BUTTONS, _S2_PADS, _S2_ENCODERS, _S2_ANALOG,
+_S2_GLOBAL_ANALOG, S2_ANALOG_MIN/MAX, S2_JOG_TICKS_PER_REV - byte offsets, bit masks,
+value ranges of each physical control) was taken from the same file's
+registerInputPackets() and wheelDeltas(); the three controls previously captured on
+real hardware (left PLAY / CUE, right PLAY) match it exactly:
+
+  Source:  https://github.com/sauri1/mixxx-traktor-s2-mk3-hid
+  File:    Traktor-Kontrol-S2-MK3-hid-scripts.js
+  License: MIT
+  Copyright (c) 2019 Antti Puranen
+
+No code from that file is copied verbatim into this project - only the numeric
+byte-offset/value constants (facts about the hardware protocol, not the mapping
+script's own expression of them) were read and re-derived independently in
+Python. The MIT license text is reproduced below in full per its terms.
+
+---
+
+MIT License
+
+Copyright (c) 2019 Antti Puranen
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

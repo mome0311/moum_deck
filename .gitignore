@@ -1,0 +1,38 @@
+.venv/
+venv/
+.venv_check/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+_ReferenceDirectory/
+*.db
+*.db-journal
+.DS_Store
+Thumbs.db
+
+# ---- added for the private source repository ----
+# test music (commercial tracks - never commit)
+_music_sample/
+# build / packaging output (installers, update packages, bundled Python)
+build/
+dist/
+*.exe
+!src/moum_deck/controllers/vendor/**/*.exe
+*.msi
+*.zip
+/python/
+# data the app writes at run time (normally in %APPDATA%\moum_deck, listed in case of a copy here)
+settings.json
+local_library.db
+analysis_cache/
+artwork_cache/
+update_check_cache.json
+*.log
+# recordings / audio
+*.wav
+*.aif
+*.aiff
+*.mp3
+*.flac
+*.m4a

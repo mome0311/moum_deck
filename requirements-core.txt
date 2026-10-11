@@ -1,0 +1,23 @@
+# Last-resort fallback list used by run_moum_deck.bat / .command ONLY if BOTH
+# requirements.txt and requirements-nomidi.txt fail to install - this omits
+# python-rtmidi AND hid. In practice `hid` is a pure-Python wrapper and almost
+# never fails on its own (see requirements-nomidi.txt), so reaching this tier
+# usually means something more unusual is wrong (e.g. no network access, or a
+# very old pip). Without these two packages the app still runs (library,
+# playback, recording, keyboard shortcuts) but MIDI/HID controllers won't be
+# detected until the user either installs Python 3.11/3.12 (recommended) or a
+# C compiler so `pip install -r requirements.txt` succeeds in full.
+#
+# Keep this in sync with requirements.txt whenever a core package's minimum version
+# changes.
+
+PySide6>=6.7.2
+sounddevice>=0.4.7
+soundfile>=0.12.1
+numpy>=1.26.4
+scipy>=1.13.1
+mutagen>=1.47.0
+mido>=1.3.2
+psutil>=5.9.8
+pytest>=8.2.2
+pytest-qt>=4.4.0

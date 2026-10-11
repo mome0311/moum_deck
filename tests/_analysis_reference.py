@@ -1,0 +1,570 @@
+"""FROZEN REFERENCE (whole-signal implementation of audio/analysis.py before the chunked rewrite, DEC-89); used only by tests/test_analysis_memory.py to prove the chunked version gives the same results. Do not edit.
+
+Offline analysis: BPM + beat grid, musical key, multi-band waveform peaks (F-09, F-10).
+
+Pure numpy/scipy implementation (no librosa/aubio) to avoid heavy/GPL dependencies and
+keep install reliable across Windows and both Apple Silicon and Intel Mac (T_ENVIRONMENT).
+Accuracy is not studio-grade - BPM/key are a starting point the user can correct by hand
+(F-09 explicitly requires manual correction to be possible), same as every DJ tool.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy.signal import find_peaks
+
+FRAME = 1024
+HOP = 256
+
+# Camelot wheel lookup: (pitch_class, is_major) -> "8A" style code
+_CAMELOT = {
+    (0, True): "8B", (0, False): "5A",
+    (1, True): "3B", (1, False): "12A",
+    (2, True): "10B", (2, False): "7A",
+    (3, True): "5B", (3, False): "2A",
+    (4, True): "12B", (4, False): "9A",
+    (5, True): "7B", (5, False): "4A",
+    (6, True): "2B", (6, False): "11A",
+    (7, True): "9B", (7, False): "6A",
+    (8, True): "4B", (8, False): "1A",
+    (9, True): "11B", (9, False): "8A",
+    (10, True): "6B", (10, False): "3A",
+    (11, True): "1B", (11, False): "10A",
+}
+_PITCH_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+
+# Krumhansl-Kessler key profiles
+_MAJOR_PROFILE = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
+_MINOR_PROFILE = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
+
+
+@dataclass
+class BeatGrid:
+    bpm: float
+    first_beat_sec: float
+    beat_period_sec: float
+
+    def beat_times(self, duration_sec: float) -> np.ndarray:
+        if self.beat_period_sec <= 0:
+            return np.array([])
+        n = int((duration_sec - self.first_beat_sec) / self.beat_period_sec) + 1
+        return self.first_beat_sec + np.arange(max(0, n)) * self.beat_period_sec
+
+
+@dataclass
+class KeyResult:
+    pitch_class: int
+    is_major: bool
+
+    @property
+    def name(self) -> str:
+        return f"{_PITCH_NAMES[self.pitch_class]} {'Major' if self.is_major else 'Minor'}"
+
+    @property
+    def camelot(self) -> str:
+        return _CAMELOT[(self.pitch_class, self.is_major)]
+
+
+# Octave preference for dance music: a tempo and its double/half are equally periodic,
+# so the final estimate is folded into this range (house/techno ~120-135, trance/hard
+# ~135-150, DnB ~170-175 stay as they are; 71.8 becomes 143.6).
+PREFERRED_BPM = (86.0, 176.0)
+_COMB_BEATS = 8          # harmonics summed when scoring a coarse tempo candidate
+_REFINE_BEATS = 32       # ... and when refining it (longer span = finer tempo resolution)
+
+
+def _interp(arr: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Linear interpolation of arr at fractional indices x (0 outside the array)."""
+    i0 = np.floor(x).astype(np.int64)
+    f = x - i0
+    ok = (i0 >= 0) & (i0 + 1 < len(arr))
+    i0c = np.clip(i0, 0, len(arr) - 2)
+    out = arr[i0c] * (1 - f) + arr[i0c + 1] * f
+    return np.where(ok, out, 0.0)
+
+
+def _comb_score(ac: np.ndarray, periods: np.ndarray, beats: int) -> np.ndarray:
+    """Sum of autocorrelation at 1..beats multiples of each period (fractional lags)."""
+    k = np.arange(1, beats + 1)[:, None]
+    lags = k * periods[None, :]
+    vals = _interp(ac, lags)
+    return vals.sum(axis=0) / np.maximum(1, (lags < len(ac) - 1).sum(axis=0))
+
+
+# ---------------------------------------------------------------------------------------
+# Tempo + beat grid
+#
+# Why the previous version put the grid "off every time" (root causes, measured on
+# synthetic tracks with a known first kick):
+#  * novelty was a full-band, log-compressed spectral flux: with offbeat hats (house,
+#    techno) the hats out-weighed the kick, so the phase (and sometimes the tempo octave)
+#    locked onto the hats - a half-beat offset;
+#  * flux frame i was mapped back to time with a hand-calibrated constant for ONE click
+#    shape; hop 512 (11.6 ms) plus 0.25-frame phase steps limited the grid to several ms
+#    of quantisation, and a smeared 2048-sample window has a different latency for a
+#    soft kick than for a hard click;
+#  * the phase was the argmax of a sum over the whole track with a (possibly) slightly
+#    wrong period, so it described the middle of the track rather than its start.
+#
+# Now: kick attacks are found in a zero-phase low-band envelope (~0.18 ms resolution)
+# and moved to the start of the kick's click if there is one; tempo is refined by
+# maximising how many of those attack times fall on one beat line modulo the period,
+# over growing time windows (continuous in the period - no integer-lag quantisation);
+# the phase is the weighted median of the attacks around that beat line. A spectral flux
+# of everything above the kick band is the fallback for material with no sub/bass content
+# and also feeds the coarse tempo. Validated on synthetic tracks (known tempo/first kick)
+# and on real tracks against their BPM tags.
+# ---------------------------------------------------------------------------------------
+_LOW_DECIM = 8              # envelopes are computed at samplerate / 8 (5.5 kHz): ~0.18 ms steps
+_LOW_BAND = (30.0, 150.0)   # Hz, kick / sub-bass (the 30 Hz edge is only used by the flux split)
+_LOW_ONSET_DELAY_SEC = -0.003  # event time minus true transient start (calibrated on synthetic kicks)
+_FOOT = 0.25                # attack start = where the slope still is this fraction of its peak
+_CLICK_LEAD_SEC = 0.035     # a click-band attack up to this long before a kick-band attack belongs to it
+_REST_OFFSET_SEC = 0.017    # flux frame start -> transient start (window centre + latency), calibrated on hat/pluck clicks
+_LOW_WEIGHT = 2.0           # kick novelty counts double in the combined tempo novelty
+_REST_PENALTY = 0.8
+_MIN_LOW_SHARE = 0.1        # 95th-percentile kick-band envelope relative to the signal RMS (real tracks: >1.5)
+_MIN_KICK_CONC = 0.10       # share of kick-event weight on the beat line below which the low band is not trusted
+
+
+def _band_envelopes(mono: np.ndarray, samplerate: int) -> tuple[np.ndarray, np.ndarray, float]:
+    """Amplitude envelopes of the kick band (30-150 Hz) and of the click band (> 2.5 kHz) at
+    samplerate/_LOW_DECIM. The kick band is low-passed zero-phase (sosfiltfilt) on the
+    decimated signal and taken through a Hilbert envelope, so it has no filter delay; the
+    click band uses a 2nd-order causal high-pass at 2.5 kHz (~0.1 ms delay)."""
+    from scipy.signal import butter, hilbert, resample_poly, sosfilt, sosfiltfilt
+
+    rate = samplerate / _LOW_DECIM
+    x = mono.astype(np.float32)
+    dec = resample_poly(x, 1, _LOW_DECIM)
+    sos = butter(2, _LOW_BAND[1] / (rate / 2), btype="low", output="sos")
+    low = np.abs(hilbert(sosfiltfilt(sos, dec)))
+    k = max(1, int(round(0.004 * rate)))
+    low = np.convolve(low, np.ones(k) / k, mode="same")
+    hp = butter(2, 2500.0 / (samplerate / 2), btype="high", output="sos")
+    hi = resample_poly(np.abs(sosfilt(hp, x)), 1, _LOW_DECIM)
+    k = max(1, int(round(0.003 * rate)))
+    hi = np.convolve(hi, np.ones(k) / k, mode="same")
+    return low, hi, rate
+
+
+def _rise(env: np.ndarray, rate: float) -> np.ndarray:
+    """Positive slope of an envelope over +-2 ms (linear, not log: a log slope fires on
+    the tail of a ducked / sidechained bass and smears the kick position)."""
+    d = max(1, int(round(0.002 * rate)))
+    on = np.zeros(len(env))
+    if len(env) > 2 * d:
+        on[d:-d] = env[2 * d:] - env[:-2 * d]
+    return np.maximum(on, 0.0)
+
+
+def _foot_events(on: np.ndarray, rate: float, gap_sec: float = 0.08, rel_height: float = 0.25,
+                 foot: float = _FOOT) -> tuple[np.ndarray, np.ndarray]:
+    """Attack events from a rise curve: each local maximum is walked back to the point
+    where the slope is still `foot` of its peak - the start of the attack rather than the
+    middle of the ramp (a soft sub-kick ramps for 20-40 ms; a DJ grid belongs on its
+    beginning). Returns (time in seconds, weight = peak slope)."""
+    if on.size < 5 or not np.any(on > 0):
+        return np.zeros(0), np.zeros(0)
+    top = float(np.percentile(on[on > 0], 98))
+    peaks, _ = find_peaks(on, height=rel_height * top, distance=max(1, int(gap_sec * rate)))
+    if peaks.size == 0:
+        return np.zeros(0), np.zeros(0)
+    max_back = int(0.06 * rate)
+    ts = np.empty(len(peaks))
+    for i, p in enumerate(peaks):
+        q = p
+        thr = foot * on[p]
+        lim = max(0, p - max_back)
+        while q > lim and on[q - 1] >= thr:
+            q -= 1
+        ts[i] = q
+    return ts / rate, on[peaks]
+
+
+def _kick_events(low_env: np.ndarray, hi_env: np.ndarray, rate: float
+                 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Kick attack events. A kick's sub ramps up for 20-50 ms but its click (beater,
+    > 2.5 kHz) starts at the very beginning, so if a click-band attack lies just before a
+    kick-band attack, the click is taken as the kick's start. Returns (t, w, low_rise)."""
+    low_rise = _rise(low_env, rate)
+    tl, wl = _foot_events(low_rise, rate)
+    if tl.size:
+        th, _ = _foot_events(_rise(hi_env, rate), rate, gap_sec=0.03)
+        if th.size:
+            i1 = np.searchsorted(th, tl - _CLICK_LEAD_SEC)       # first click in the window
+            i2 = np.searchsorted(th, tl + 0.004)
+            has = i2 > i1
+            tl = np.where(has, th[np.minimum(i1, len(th) - 1)], tl)
+    return tl, wl, low_rise
+
+
+def _rest_flux(mono: np.ndarray, samplerate: int) -> np.ndarray:
+    """Log-compressed spectral flux of everything above the kick band, one value per HOP.
+    Chunked so memory stays small for long tracks (the earlier all-frames version
+    materialised ~500 MB for a 6-minute track)."""
+    n_frames = (len(mono) - FRAME) // HOP
+    if n_frames < 2:
+        return np.zeros(1)
+    window = np.hanning(FRAME).astype(np.float32)
+    lo_bin = int(np.ceil(_LOW_BAND[1] * FRAME / samplerate))
+    view = np.lib.stride_tricks.sliding_window_view(mono.astype(np.float32), FRAME)
+    flux = np.zeros(n_frames)
+    prev = None
+    step = 2048
+    for s in range(0, n_frames, step):
+        e = min(n_frames, s + step)
+        frames = view[s * HOP:e * HOP:HOP] * window
+        spec = np.log1p(100.0 * np.abs(np.fft.rfft(frames, axis=1))[:, lo_bin:])
+        if prev is not None:
+            spec = np.vstack([prev, spec])
+            flux[s:e] = np.sum(np.maximum(np.diff(spec, axis=0), 0.0), axis=1)
+        else:
+            flux[s + 1:e] = np.sum(np.maximum(np.diff(spec, axis=0), 0.0), axis=1)
+        prev = spec[-1:]
+    return flux
+
+
+def _norm_novelty(x: np.ndarray, frame_rate: float) -> np.ndarray:
+    win = max(3, int(frame_rate * 0.5))
+    local = np.convolve(x, np.ones(win) / win, mode="same")
+    nov = np.maximum(x - local, 0.0)
+    s = float(np.sqrt(np.mean(nov ** 2)))
+    return nov / s if s > 0 else nov
+
+
+def _pick_events(sig: np.ndarray, rate: float, min_gap_sec: float, rel_height: float
+                 ) -> tuple[np.ndarray, np.ndarray]:
+    """Onset events (time in seconds, weight) = local maxima of sig, with parabolic
+    sub-sample position."""
+    if sig.size < 5 or not np.any(sig > 0):
+        return np.zeros(0), np.zeros(0)
+    top = float(np.percentile(sig[sig > 0], 98))
+    peaks, _ = find_peaks(sig, height=rel_height * top, distance=max(1, int(min_gap_sec * rate)))
+    p = peaks[(peaks > 0) & (peaks < len(sig) - 1)]
+    if p.size == 0:
+        return np.zeros(0), np.zeros(0)
+    y0, y1, y2 = sig[p - 1], sig[p], sig[p + 1]
+    den = y0 - 2 * y1 + y2
+    frac = np.where(np.abs(den) > 1e-12, 0.5 * (y0 - y2) / np.where(den == 0, 1, den), 0.0)
+    return (p + np.clip(frac, -0.5, 0.5)) / rate, sig[p]
+
+
+_PEAK_HALF_WIDTH_SEC = 0.006   # events within +-6 ms of the beat line count (triangular)
+
+
+def _vector_strength(t: np.ndarray, w: np.ndarray, period: float) -> tuple[float, float]:
+    """(concentration, phase in seconds) of event times modulo `period`: the fraction of
+    the total event weight that falls within +-_PEAK_HALF_WIDTH_SEC of the best beat
+    line (triangular kernel), and where that line is. Unlike a plain circular mean
+    (vector strength) this is not dragged around by a second cluster of events at
+    another phase, e.g. a bass-only intro followed by kicks."""
+    tot = float(np.sum(w))
+    if tot <= 0 or t.size == 0:
+        return 0.0, 0.0
+    nb = 1024
+    idx = ((t % period) / period * nb).astype(np.int64) % nb
+    hist = np.bincount(idx, weights=w, minlength=nb)
+    half = max(1, int(round(_PEAK_HALF_WIDTH_SEC / period * nb)))
+    kern = np.concatenate([np.arange(1, half + 1), np.arange(half - 1, 0, -1)]).astype(float)
+    kern /= kern.max()
+    padded = np.concatenate([hist[-half:], hist, hist[:half]])
+    sm = np.convolve(padded, kern, mode="same")[half:half + nb]
+    i = int(np.argmax(sm))
+    return float(sm[i] / tot), (i + 0.5) / nb * period
+
+
+def _scan_bpm(t: np.ndarray, w: np.ndarray, centre: float, half_width: float, step: float,
+              window_sec: float) -> float:
+    """BPM near `centre` that maximises the vector strength of the events in the first
+    `window_sec` seconds (the busiest such window)."""
+    if t.size == 0:
+        return centre
+    if t[-1] - t[0] > window_sec:
+        # the window with the most onset weight (a drumless intro / breakdown would
+        # otherwise decide the tempo); starts are spread by half a window
+        starts = np.arange(t[0], t[-1] - window_sec + window_sec / 2, window_sec / 2)
+        csum = np.concatenate([[0.0], np.cumsum(w)])
+        lo_i, hi_i = np.searchsorted(t, starts), np.searchsorted(t, starts + window_sec)
+        s0 = starts[int(np.argmax(csum[hi_i] - csum[lo_i]))]
+        sel = (t >= s0) & (t <= s0 + window_sec)
+    else:
+        sel = np.ones(len(t), bool)
+    ts, ws = t[sel], w[sel]
+    cands = np.arange(centre - half_width, centre + half_width + step / 2, step)
+    r = np.array([_vector_strength(ts, ws, 60.0 / b)[0] for b in cands])
+    if r.max() <= 0:
+        return centre
+    # centre of the plateau of near-maximal candidates (robust to a flat/noisy top)
+    good = np.where(r >= r.max() - 0.15 * (r.max() - np.median(r)))[0]
+    groups = np.split(good, np.where(np.diff(good) > 1)[0] + 1)
+    best = max(groups, key=lambda g: r[g].sum())
+    return float(np.sum(cands[best] * r[best]) / np.sum(r[best]))
+
+
+def _robust_phase(t: np.ndarray, w: np.ndarray, period: float) -> tuple[float, float]:
+    """Beat phase (seconds, 0..period) of the events and its concentration R. The
+    histogram peak is only quantised to ~0.4 ms, so it just seeds a weighted median of the events that lie within +-25 ms of it."""
+    r, ph = _vector_strength(t, w, period)
+    off = (t - ph + period / 2) % period - period / 2
+    near = np.abs(off) <= min(0.025, period / 6)
+    if np.count_nonzero(near) >= 3:
+        o, ww = off[near], w[near]
+        order = np.argsort(o)
+        cum = np.cumsum(ww[order])
+        ph += float(o[order][int(np.searchsorted(cum, cum[-1] / 2))])
+    return ph % period, r
+
+
+def detect_bpm_and_grid(samples: np.ndarray, samplerate: int,
+                        min_bpm: float = 60.0, max_bpm: float = 200.0,
+                        preferred: tuple[float, float] = PREFERRED_BPM) -> BeatGrid:
+    """Tempo + beat grid.
+
+    1. Two onset sources: kick attacks (low band, zero-phase, 0.18 ms resolution, moved to the
+       kick click if present) and
+       spectral flux above 150 Hz (hats/snares/melodic onsets).
+    2. Coarse tempo: autocorrelation of the combined novelty with a comb score
+       (1..8 beat multiples), folded into PREFERRED_BPM.
+    3. Precise tempo: scan of how many onset events share one beat line, over growing
+       time windows (0.0002-BPM steps at the end).
+    4. Near-integer results snap to the integer (most dance tracks are).
+    5. Grid phase: robust phase of the kick events (flux events if the low band has no
+       usable beat), expressed as the first beat at/after t=0."""
+    mono = samples.mean(axis=1) if samples.ndim == 2 else samples
+    default = BeatGrid(bpm=120.0, first_beat_sec=0.0, beat_period_sec=0.5)
+    if len(mono) < samplerate * 4:
+        return default
+
+    low_env, hi_env, low_rate = _band_envelopes(mono, samplerate)
+    tl, wl, low_fine = _kick_events(low_env, hi_env, low_rate)
+    low_share = float(np.percentile(low_env, 95) / (np.sqrt(np.mean(mono.astype(np.float64) ** 2)) + 1e-12))
+    if low_share < _MIN_LOW_SHARE:      # no sub / bass content at all: the "kick" events would be noise
+        tl, wl = np.zeros(0), np.zeros(0)
+    tl = tl - _LOW_ONSET_DELAY_SEC
+    rest = _rest_flux(mono, samplerate)
+    frame_rate = samplerate / HOP
+    if len(rest) < int(frame_rate * 4):
+        return default
+    # pool the fine low-band onsets onto the HOP grid (max keeps the sharp transient)
+    pool = HOP // _LOW_DECIM
+    n = len(rest)
+    lp = np.zeros(n)
+    m = min(n, len(low_fine) // pool)
+    lp[:m] = low_fine[:m * pool].reshape(m, pool).max(axis=1)
+    nov_low = _norm_novelty(lp, frame_rate)
+    nov_rest = _norm_novelty(rest, frame_rate)
+    novelty = _LOW_WEIGHT * nov_low + nov_rest
+    if not np.any(novelty > 0):
+        return default
+    novelty = novelty - novelty.mean()
+
+    max_lag = min(len(novelty) - 2, int(frame_rate * 60.0 / min_bpm * _REFINE_BEATS) + 2)
+    n_fft = 1 << int(np.ceil(np.log2(2 * len(novelty))))
+    spec = np.fft.rfft(novelty, n_fft)
+    ac = np.fft.irfft(spec * np.conj(spec), n_fft)[:max_lag + 1]
+    if ac[0] <= 0:
+        return default
+    ac = ac / ac[0]
+
+    bpms = np.arange(min_bpm, max_bpm, 0.05)
+    scores = _comb_score(ac, frame_rate * 60.0 / bpms, _COMB_BEATS)
+    coarse = float(bpms[int(np.argmax(scores))])
+    lo, hi = preferred
+    while coarse < lo and coarse * 2 < max_bpm * 2:
+        coarse *= 2
+    while coarse >= hi and coarse / 2 >= min_bpm / 2:
+        coarse /= 2
+
+    fine = np.arange(coarse - 1.0, coarse + 1.0, 0.005)
+    fine_scores = _comb_score(ac, frame_rate * 60.0 / fine, _REFINE_BEATS)
+    bpm = float(fine[int(np.argmax(fine_scores))])
+
+    # onset events: kick events, and the fallback from the flux curve
+    tr, wr = _pick_events(nov_rest, frame_rate, 0.06, 0.25)
+    if tr.size:
+        tr = tr + _REST_OFFSET_SEC
+
+    def refine(t, w, b):
+        for win, half, step in ((30.0, 0.5, 0.01), (90.0, 0.08, 0.003), (1e9, 0.02, 0.0007),
+                                (1e9, 0.003, 0.0002)):
+            b = _scan_bpm(t, w, b, half, step, win)
+        return b
+
+    cand = []
+    if tl.size >= 16:
+        bl = refine(tl, wl, bpm)
+        pl, rl = _robust_phase(tl, wl, 60.0 / bl)
+        cand.append((rl + (1.0 if rl >= _MIN_KICK_CONC else 0.0), bl, pl, tl, wl))   # kick grid wins when usable
+    if tr.size >= 16:
+        br = refine(tr, wr, bpm)
+        pr, rr = _robust_phase(tr, wr, 60.0 / br)
+        cand.append((rr * _REST_PENALTY, br, pr, tr, wr))
+    if not cand:
+        return BeatGrid(bpm=round(bpm, 2), first_beat_sec=0.0, beat_period_sec=round(60.0 / bpm, 6))
+    _, bpm, phase, te, we = max(cand, key=lambda c: c[0])
+
+    if abs(bpm - round(bpm)) <= 0.02:
+        bpm = float(round(bpm))
+        phase, _ = _robust_phase(te, we, 60.0 / bpm)
+    period_sec = 60.0 / bpm
+    first_beat_sec = phase % period_sec
+    return BeatGrid(bpm=round(bpm, 3), first_beat_sec=round(float(first_beat_sec), 4),
+                    beat_period_sec=round(period_sec, 6))
+
+
+def detect_key(samples: np.ndarray, samplerate: int) -> KeyResult:
+    """Krumhansl-Schmuckler key estimation from an averaged chroma vector."""
+    mono = samples.mean(axis=1) if samples.ndim == 2 else samples
+    # Downmix and stride to bound analysis cost on long tracks; chroma is a slow-moving
+    # summary statistic so a coarse hop is enough.
+    frame = 8192
+    hop = 4096
+    n_frames = max(1, (len(mono) - frame) // hop)
+    chroma = np.zeros(12)
+    window = np.hanning(frame)
+    freqs = np.fft.rfftfreq(frame, d=1.0 / samplerate)
+    with np.errstate(divide="ignore"):
+        midi = 69 + 12 * np.log2(np.maximum(freqs, 1e-6) / 440.0)
+    pitch_class = np.round(midi).astype(int) % 12
+    valid = (freqs > 55) & (freqs < 5000)
+
+    step = max(1, n_frames // 200)  # cap work on very long tracks
+    for i in range(0, n_frames, step):
+        start = i * hop
+        seg = mono[start:start + frame]
+        if seg.shape[0] < frame:
+            continue
+        mag = np.abs(np.fft.rfft(seg * window))
+        for pc in range(12):
+            mask = valid & (pitch_class == pc)
+            if np.any(mask):
+                chroma[pc] += mag[mask].sum()
+
+    if chroma.sum() <= 0:
+        return KeyResult(pitch_class=0, is_major=True)
+
+    best_score = -np.inf
+    best = (0, True)
+    for shift in range(12):
+        major = np.roll(_MAJOR_PROFILE, shift)
+        minor = np.roll(_MINOR_PROFILE, shift)
+        score_major = np.corrcoef(chroma, major)[0, 1]
+        score_minor = np.corrcoef(chroma, minor)[0, 1]
+        if score_major > best_score:
+            best_score, best = score_major, (shift, True)
+        if score_minor > best_score:
+            best_score, best = score_minor, (shift, False)
+
+    return KeyResult(pitch_class=best[0], is_major=best[1])
+
+
+@dataclass
+class WaveformData:
+    """Downsampled per-bucket waveform for rendering (F-10). One row per `bucket_size`
+    source samples: [overall_peak, low_energy, mid_energy, high_energy], each 0-255."""
+    bucket_size: int
+    samplerate: int
+    peaks: np.ndarray  # (n_buckets, 4) uint8
+
+    def bucket_seconds(self) -> float:
+        return self.bucket_size / self.samplerate
+
+
+WAVEFORM_BUCKET = 128   # ~2.9 ms at 44.1 kHz -> 344 columns per second
+
+
+def _finite_mono(samples: np.ndarray, min_len: int) -> np.ndarray:
+    """Mono float32 mix for the waveform builders: NaN / inf (a hostile or damaged file, or a
+    caller that skipped load_audio's clean-up) become silence, and a clip shorter than
+    `min_len` samples (0-length / a few samples) is zero-padded so it still yields one bucket
+    instead of failing the reshape."""
+    mono = (samples.mean(axis=1) if samples.ndim == 2 else samples).astype(np.float32)
+    if not np.isfinite(mono).all():
+        mono = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
+    if len(mono) < min_len:
+        mono = np.pad(mono, (0, min_len - len(mono)))
+    return mono
+
+
+def compute_waveform(samples: np.ndarray, samplerate: int, bucket_size: int = WAVEFORM_BUCKET) -> WaveformData:
+    """Per-bucket [peak, low, mid, high] amplitudes (uint8), the way DJ software draws
+    band waveforms: the signal is split with proper crossover filters (low < 200 Hz,
+    mid 200 Hz - 2.5 kHz, high > 2.5 kHz), and each band's *peak amplitude* is taken per
+    ~3 ms bucket.
+
+    The previous version ran a 512-sample FFT per 11.6 ms bucket and summed magnitude
+    bins: the low band was only 2-3 FFT bins wide (86 Hz resolution), results jumped
+    between neighbouring buckets and the display looked coarse. Bands are scaled against
+    a high percentile (not the single loudest sample) with a gentle curve so quiet
+    passages still show detail."""
+    from scipy.signal import butter, sosfilt
+
+    mono = _finite_mono(samples, bucket_size)
+    n_buckets = max(1, len(mono) // bucket_size)
+    trimmed = mono[:n_buckets * bucket_size]
+
+    def bucket_peak(x: np.ndarray) -> np.ndarray:
+        return np.abs(x[:n_buckets * bucket_size]).reshape(n_buckets, bucket_size).max(axis=1)
+
+    nyq = samplerate / 2
+    low = sosfilt(butter(4, 200 / nyq, btype="low", output="sos"), trimmed)
+    mid = sosfilt(butter(4, [200 / nyq, 2500 / nyq], btype="band", output="sos"), trimmed)
+    high = sosfilt(butter(4, 2500 / nyq, btype="high", output="sos"), trimmed)
+
+    def _to_u8(x: np.ndarray) -> np.ndarray:
+        ref = np.percentile(x, 99.7) if x.size else 0.0
+        if ref <= 0:
+            return np.zeros_like(x, dtype=np.uint8)
+        v = np.clip(x / ref, 0.0, 1.0) ** 0.8          # mild lift for quieter detail
+        return np.round(v * 255).astype(np.uint8)
+
+    out = np.stack([_to_u8(bucket_peak(trimmed)), _to_u8(bucket_peak(low)),
+                    _to_u8(bucket_peak(mid)), _to_u8(bucket_peak(high))], axis=1)
+    return WaveformData(bucket_size=bucket_size, samplerate=samplerate, peaks=out)
+
+
+DETAIL_BUCKET = 32       # ~0.7 ms at 44.1 kHz -> ~1380 columns per second
+DETAIL_RMS_WINDOW = 256  # RMS window (samples) behind each detail bucket
+
+
+def compute_waveform_detail(samples: np.ndarray, samplerate: int, bucket_size: int = DETAIL_BUCKET,
+                            rms_window: int = DETAIL_RMS_WINDOW) -> np.ndarray:
+    """Fine display-only waveform for the zoomed lanes, computed on load from the decoded
+    samples (not stored, so existing analysis data stays valid). Returns (n, 6) uint8:
+    [peak_low, peak_mid, peak_high, rms_low, rms_mid, rms_high], one row per `bucket_size`
+    samples. Same crossover bands and scaling reference as `compute_waveform`; the RMS
+    columns are the 'body' layer (RMS over `rms_window` samples ending at the bucket,
+    scaled x1.6 so the body fills a visible fraction of the peak outline)."""
+    from scipy.signal import butter, sosfilt
+
+    mono = _finite_mono(samples, max(bucket_size, rms_window))
+    n = max(1, len(mono) // bucket_size)
+    mono = mono[:n * bucket_size]
+    nyq = samplerate / 2
+    sos = (butter(4, 200 / nyq, btype="low", output="sos"),
+           butter(4, [200 / nyq, 2500 / nyq], btype="band", output="sos"),
+           butter(4, 2500 / nyq, btype="high", output="sos"))
+    peaks, rmss = [], []
+    win = max(1, rms_window // bucket_size)
+    kernel_pad = np.zeros(win - 1, dtype=np.float32)
+    for s in sos:
+        x = sosfilt(s, mono).astype(np.float32)
+        ax = np.abs(x)
+        pk = ax.reshape(n, bucket_size).max(axis=1)
+        ms = (x * x).reshape(n, bucket_size).mean(axis=1)           # mean square per bucket
+        cs = np.cumsum(np.concatenate([kernel_pad, ms]), dtype=np.float64)
+        cs = np.concatenate([[0.0], cs])
+        rms = np.sqrt(np.maximum((cs[win:] - cs[:-win]) / win, 0.0)).astype(np.float32)
+        # centre the trailing window on its bucket
+        shift = win // 2
+        if shift:
+            rms = np.concatenate([rms[shift:], np.zeros(shift, dtype=np.float32)])
+        ref = float(np.percentile(pk[::4], 99.7)) if pk.size else 0.0
+        if ref <= 0:
+            peaks.append(np.zeros(n, np.uint8)); rmss.append(np.zeros(n, np.uint8))
+            continue
+        peaks.append(np.round(np.clip(pk / ref, 0, 1) ** 0.8 * 255).astype(np.uint8))
+        rmss.append(np.round(np.clip(rms * 1.6 / ref, 0, 1) ** 0.8 * 255).astype(np.uint8))
+    return np.stack(peaks + rmss, axis=1)

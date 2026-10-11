@@ -1,0 +1,17 @@
+{
+  "show_version": true,
+  "show_status": true,
+  "text_color": "#ffffff",
+  "status_color": "#e7e7e7",
+  "version_pos": [
+    40,
+    327.9
+  ],
+  "status_pos": [
+    40,
+    350.7
+  ],
+  "font_size": 12,
+  "min_seconds": 3.0,
+  "linger_seconds": 1.5
+}

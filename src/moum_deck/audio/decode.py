@@ -1,0 +1,175 @@
+"""Audio file decoding (F-22: mp3 / AAC(m4a) / ALAC / wav / aiff / flac).
+
+wav/aiff/flac - and mp3, with libsndfile >= 1.1 (the bundled soundfile wheel) - are decoded
+directly via libsndfile (soundfile), no external binary needed. m4a(AAC)/ALAC (and mp3 if
+libsndfile can't read it) are decoded by shelling out to the `ffmpeg` binary, which must be
+on PATH (see README_ja.md, "インストール"). Decoded PCM is cached on disk next to the analysis
+cache so repeated loads of the same file are fast (see library/analysis_cache.py).
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+SUPPORTED_EXTENSIONS = {".mp3", ".m4a", ".alac", ".wav", ".aiff", ".aif", ".flac"}
+_SOUNDFILE_EXTENSIONS = {".wav", ".aiff", ".aif", ".flac"}
+_FFMPEG_EXTENSIONS = {".mp3", ".m4a", ".alac"}
+
+ENGINE_SAMPLERATE = 44100
+FFMPEG_TIMEOUT_SEC = 20 * 60   # a hung ffmpeg must not block a load worker forever
+
+
+class UnsupportedFormatError(Exception):
+    pass
+
+
+class DecodeError(Exception):
+    pass
+
+
+@dataclass
+class LoadedTrack:
+    samples: np.ndarray  # (n_samples, 2) float32, resampled to ENGINE_SAMPLERATE
+    samplerate: int
+    duration_sec: float
+    path: Path
+
+
+def ffmpeg_available() -> bool:
+    return shutil.which("ffmpeg") is not None
+
+
+_ffmpeg_cached: bool | None = None
+
+
+def playable_here(path) -> bool:
+    """Can this file be decoded on this machine? AAC (m4a) / ALAC need ffmpeg; without it
+    such tracks are hidden from the library instead of failing on load. The ffmpeg lookup is
+    done once per run (installing ffmpeg takes effect after a restart)."""
+    global _ffmpeg_cached
+    ext = Path(str(path)).suffix.lower()
+    if ext not in (".m4a", ".alac"):
+        return True
+    if _ffmpeg_cached is None:
+        _ffmpeg_cached = ffmpeg_available()
+    return _ffmpeg_cached
+
+
+def _to_stereo(data: np.ndarray) -> np.ndarray:
+    if data.ndim == 1:
+        return np.column_stack([data, data]).astype(np.float32)
+    if data.shape[1] == 1:
+        return np.column_stack([data[:, 0], data[:, 0]]).astype(np.float32)
+    if data.shape[1] > 2:
+        return data[:, :2].astype(np.float32)
+    return data.astype(np.float32, copy=False)     # already float32 stereo: no second copy of a long file
+
+
+def _resample(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Band-limited polyphase sample-rate conversion (e.g. 44.1 <-> 48 kHz). The old
+    linear interpolation dulled the top end and folded aliases into the audible range,
+    so picking a different engine sample rate made every track sound worse."""
+    if src_rate == dst_rate or data.shape[0] == 0:
+        return data
+    from math import gcd
+
+    from scipy.signal import resample_poly
+
+    g = gcd(int(src_rate), int(dst_rate))
+    up, down = int(dst_rate) // g, int(src_rate) // g
+    if up <= 2000 and down <= 2000:
+        return resample_poly(data, up, down, axis=0).astype(np.float32)
+    return _resample_linear(data, src_rate, dst_rate)
+
+
+def _resample_linear(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    if src_rate == dst_rate or data.shape[0] == 0:
+        return data
+    duration = data.shape[0] / src_rate
+    n_out = max(1, int(round(duration * dst_rate)))
+    src_positions = np.linspace(0, data.shape[0] - 1, num=n_out)
+    idx0 = np.floor(src_positions).astype(np.int64)
+    idx1 = np.clip(idx0 + 1, 0, data.shape[0] - 1)
+    frac = (src_positions - idx0)[:, None]
+    return (data[idx0] * (1 - frac) + data[idx1] * frac).astype(np.float32)
+
+
+def _decode_via_soundfile(path: Path) -> tuple[np.ndarray, int]:
+    try:
+        data, samplerate = sf.read(str(path), dtype="float32", always_2d=True)
+    except Exception as exc:  # noqa: BLE001 - surfaced as DecodeError for the caller
+        raise DecodeError(f"failed to decode {path.name}: {exc}") from exc
+    return _to_stereo(data), samplerate
+
+
+def _decode_via_ffmpeg(path: Path, target_samplerate: int) -> tuple[np.ndarray, int]:
+    if not ffmpeg_available():
+        raise DecodeError(
+            f"ffmpeg not found on PATH; required to decode {path.suffix} files (install ffmpeg and restart moum deck)"
+        )
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(path),
+        "-f", "f32le", "-ac", "2", "-ar", str(target_samplerate), "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, check=True, timeout=FFMPEG_TIMEOUT_SEC)
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.decode(errors="ignore").strip()[-500:]     # a damaged file can make ffmpeg very chatty
+        raise DecodeError(f"ffmpeg failed to decode {path.name}: {detail}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DecodeError(f"ffmpeg took too long to decode {path.name} (gave up after "
+                          f"{FFMPEG_TIMEOUT_SEC // 60} minutes)") from exc
+    except OSError as exc:      # found on PATH but cannot be started
+        raise DecodeError(f"could not run ffmpeg for {path.name}: {exc}") from exc
+    raw = np.frombuffer(proc.stdout, dtype=np.float32)
+    if raw.size == 0:
+        raise DecodeError(f"ffmpeg produced no audio for {path.name} (corrupt or unsupported file)")
+    data = raw.reshape(-1, 2)
+    return data, target_samplerate
+
+
+def load_audio(path: Path, target_samplerate: int = ENGINE_SAMPLERATE) -> LoadedTrack:
+    """Decode `path` fully into memory, resampled to `target_samplerate` (the engine's
+    configured sample rate - see Settings > Audio buffer's sample rate choice), stereo."""
+    path = Path(path)
+    ext = path.suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise UnsupportedFormatError(f"unsupported extension: {ext}")
+
+    try:
+        return _load_audio(path, ext, target_samplerate)
+    except MemoryError as exc:   # a multi-hour file on a small machine: a clear message, not a crash
+        raise DecodeError(f"not enough memory to load {path.name} (too long for this computer)") from exc
+
+
+def _load_audio(path: Path, ext: str, target_samplerate: int) -> LoadedTrack:
+    if ext in _SOUNDFILE_EXTENSIONS:
+        data, samplerate = _decode_via_soundfile(path)
+    elif ext == ".mp3":
+        try:
+            data, samplerate = _decode_via_soundfile(path)
+        except DecodeError:
+            data, samplerate = _decode_via_ffmpeg(path, target_samplerate)
+    elif ext in _FFMPEG_EXTENSIONS:
+        data, samplerate = _decode_via_ffmpeg(path, target_samplerate)
+    else:  # pragma: no cover - guarded by SUPPORTED_EXTENSIONS check above
+        raise UnsupportedFormatError(f"unsupported extension: {ext}")
+
+    if data.shape[0] == 0:
+        raise DecodeError(f"{path.name} contains no audio (empty file)")
+
+    if not np.isfinite(data).all():
+        # a NaN / inf from a decoder would poison the biquad state (EQ / filter) for good
+        data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+
+    if samplerate != target_samplerate:
+        data = _resample(data, samplerate, target_samplerate)
+        samplerate = target_samplerate
+
+    duration_sec = data.shape[0] / samplerate
+    return LoadedTrack(samples=data, samplerate=samplerate, duration_sec=duration_sec, path=path)
