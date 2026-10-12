@@ -3,6 +3,7 @@
 # which prepares the .icns icon and wraps the result in a .dmg.
 # Builds for the architecture of the Python running PyInstaller (Intel or Apple Silicon);
 # a universal2 bundle is not possible because numpy / scipy ship no universal2 wheels.
+import os
 import re
 from pathlib import Path
 
@@ -11,6 +12,7 @@ SRC = ROOT / "src"
 PKG = SRC / "moum_deck"
 VERSION = re.search(r'__version__\s*=\s*"([^"]+)"', (PKG / "__init__.py").read_text(encoding="utf-8")).group(1)
 ICNS = Path(SPECPATH) / "build" / "moum_deck.icns"   # made by build_mac.sh
+MIN_MACOS = os.environ.get("MOUM_MIN_MACOS", "12.0")   # set by build_mac.sh
 
 # Files the app reads next to its modules (Path(__file__)-relative). The Windows hidapi DLLs
 # are left out of the macOS bundle.
@@ -61,7 +63,7 @@ app = BUNDLE(
         "CFBundleDisplayName": "moum deck",
         "CFBundleShortVersionString": VERSION,
         "CFBundleVersion": VERSION,
-        "LSMinimumSystemVersion": "12.0",
+        "LSMinimumSystemVersion": MIN_MACOS,
         "NSHighResolutionCapable": True,
         "LSApplicationCategoryType": "public.app-category.music",
     },

@@ -4,7 +4,9 @@
 #   packaging/macos/build_mac.sh [python]
 #
 # [python] must be a Python 3.11+ with requirements.txt and pyinstaller installed
-# (default: "python3" on PATH). Output: packaging/macos/dist/moum_deck-<version>-mac-<arch>.dmg
+# (default: "python3" on PATH). MOUM_MIN_MACOS (default 12.0) is the oldest macOS the
+# bundle must run on; it becomes LSMinimumSystemVersion and the build fails if any bundled
+# binary needs a newer one. Output: packaging/macos/dist/moum_deck-<version>-mac-<arch>.dmg
 # where <arch> is "intel" or "arm64" - the names the in-app updater picks per Mac.
 set -euo pipefail
 
@@ -12,6 +14,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 PY="${1:-python3}"
 BUILD="$HERE/build"
+export MOUM_MIN_MACOS="${MOUM_MIN_MACOS:-12.0}"
+MIN_MACOS="$MOUM_MIN_MACOS"
 DIST="$HERE/dist"
 
 VERSION="$(sed -n 's/^__version__ *= *"\(.*\)"/\1/p' "$ROOT/src/moum_deck/__init__.py")"
@@ -20,7 +24,7 @@ case "$("$PY" -c 'import platform; print(platform.machine())')" in
     x86_64) ARCH=intel ;;
     *) echo "unsupported architecture" >&2; exit 1 ;;
 esac
-echo "[build] moum deck $VERSION for mac-$ARCH"
+echo "[build] moum deck $VERSION for mac-$ARCH (macOS $MIN_MACOS or later)"
 
 rm -rf "$BUILD" "$DIST"
 mkdir -p "$BUILD" "$DIST"
@@ -44,7 +48,6 @@ codesign --verify --deep --strict "$APP"
 
 # every bundled binary must load on the oldest supported macOS (a build machine with a newer
 # macOS or newer wheels can silently raise this)
-MIN_MACOS="12.0"
 TOO_NEW="$(find "$APP" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) -print0 |
     while IFS= read -r -d '' f; do
         file -b "$f" | grep -q Mach-O || continue
