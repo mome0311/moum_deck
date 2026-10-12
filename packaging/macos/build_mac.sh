@@ -49,7 +49,9 @@ TOO_NEW="$(find "$APP" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 
     while IFS= read -r -d '' f; do
         file -b "$f" | grep -q Mach-O || continue
         v="$(otool -l "$f" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit} /LC_VERSION_MIN_MACOSX/{m=1} m&&/version/{print $2; exit}')"
-        [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$MIN_MACOS" "$v" | sort -V | tail -1)" != "$MIN_MACOS" ] && echo "$v ${f#"$APP"/}"
+        if [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$MIN_MACOS" "$v" | sort -V | tail -1)" != "$MIN_MACOS" ]; then
+            echo "$v ${f#"$APP"/}"
+        fi
     done)"
 if [ -n "$TOO_NEW" ]; then
     echo "[build] ERROR: binaries that need a macOS newer than $MIN_MACOS:" >&2
