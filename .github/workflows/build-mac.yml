@@ -28,8 +28,10 @@ jobs:
         include:
           - runner: macos-15-intel
             arch: intel
+            uv_platform: x86_64-apple-darwin
           - runner: macos-14
             arch: arm64
+            uv_platform: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -50,10 +52,14 @@ jobs:
             exit 1
           fi
 
-      - name: Install dependencies
+      # pip would pick the wheels made for the runner's own macOS (numpy / scipy have
+      # macOS 14+ only builds), which do not load on macOS 12. uv resolves for the target
+      # platform with MACOSX_DEPLOYMENT_TARGET (12.0) as the minimum instead.
+      - name: Install dependencies (wheels that run on macOS 12)
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller==6.22.3
+          python -m pip install uv==0.13.0
+          python -m uv pip install --system --python-platform "${{ matrix.uv_platform }}" \
+            -r requirements.txt pyinstaller==6.22.3
 
       - name: macOS tests
         run: PYTHONPATH=tests python -m pytest -q -p silent_audio_plugin tests/test_mac_platform.py
