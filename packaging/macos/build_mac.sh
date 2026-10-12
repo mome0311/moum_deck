@@ -42,6 +42,21 @@ iconutil -c icns "$ICONSET" -o "$BUILD/moum_deck.icns"
 APP="$DIST/moum deck.app"
 codesign --verify --deep --strict "$APP"
 
+# every bundled binary must load on the oldest supported macOS (a build machine with a newer
+# macOS or newer wheels can silently raise this)
+MIN_MACOS="12.0"
+TOO_NEW="$(find "$APP" -type f \( -name '*.dylib' -o -name '*.so' -o -perm -111 \) -print0 |
+    while IFS= read -r -d '' f; do
+        file -b "$f" | grep -q Mach-O || continue
+        v="$(otool -l "$f" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit} /LC_VERSION_MIN_MACOSX/{m=1} m&&/version/{print $2; exit}')"
+        [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$MIN_MACOS" "$v" | sort -V | tail -1)" != "$MIN_MACOS" ] && echo "$v ${f#"$APP"/}"
+    done)"
+if [ -n "$TOO_NEW" ]; then
+    echo "[build] ERROR: binaries that need a macOS newer than $MIN_MACOS:" >&2
+    echo "$TOO_NEW" >&2
+    exit 1
+fi
+
 # .dmg: the app plus an Applications shortcut to drag it onto
 STAGE="$BUILD/dmg"
 mkdir -p "$STAGE"
