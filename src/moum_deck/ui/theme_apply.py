@@ -77,7 +77,10 @@ def switch_theme(name: str) -> bool:
     app = QApplication.instance()
     if app is None:
         return True
-    widgets = list(app.allWidgets())
+    # PySide6 6.9 (the version used on macOS 12) can hand back a stale wrapper of another
+    # type (QWidgetItem) for a widget whose address was reused; such an entry has no widget
+    # API at all, so skip it rather than abort the whole switch
+    widgets = [w for w in app.allWidgets() if isinstance(w, QWidget)]
     if app.styleSheet():
         theme.apply_app_stylesheet()
     for w in widgets:
@@ -86,5 +89,8 @@ def switch_theme(name: str) -> bool:
         hook = getattr(w, "theme_changed", None)
         if callable(hook):
             hook()
-        w.update()
+        # QWidget.update, not w.update(): item views (QListView, QTableView, QHeaderView)
+        # also have update(QModelIndex), and PySide6 6.9 (the version used on macOS 12)
+        # resolves a bare w.update() on them to that overload and raises TypeError
+        QWidget.update(w)
     return True

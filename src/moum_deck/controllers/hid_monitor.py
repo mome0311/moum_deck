@@ -11,8 +11,9 @@ from __future__ import annotations
 import sys
 
 # Import order matters: s2mk3 registers the bundled hidapi.dll's directory
-# (os.add_dll_directory) as a side effect of importing it, which the bare `import hid`
-# below depends on to succeed on a machine with no system-wide hidapi install.
+# (os.add_dll_directory, Windows) / preloads the bundled libhidapi.dylib (macOS) as a
+# side effect of importing it, which the bare `import hid` below depends on to succeed
+# on a machine with no system-wide hidapi install.
 from .s2mk3 import PRODUCT_NAME_HINT, VENDOR_ID_NATIVE_INSTRUMENTS
 
 import hid

@@ -53,6 +53,10 @@ def _file_url_to_path(url: str) -> Path | None:
         if len(text) >= 3 and text[0] == "/" and text[2] in ":|" and text[1].isalpha():
             text = text[1] + ":" + text[3:]       # /C:/Music/a.mp3 -> C:/Music/a.mp3
         return Path(text)
+    if not (host and host.lower() != "localhost") and text.startswith("//"):
+        # file://localhost//Users/x.mp3: POSIX keeps a leading "//" as-is, which then never
+        # matches the real file's path; on a local path it means plain "/"
+        text = "/" + text.lstrip("/")
     return Path(text)
 
 

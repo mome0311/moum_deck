@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sys
 import threading
 import time
 from pathlib import Path
@@ -41,6 +42,7 @@ from .header_widget import HeaderWidget
 from .key_config import DEFAULT_BINDINGS
 from .library_widget import TRACK_MIME_TYPE, LibraryWidget, art_color_for, decode_track_rows
 from .library_splitter import LibrarySplitter
+from .mac_permissions import input_monitoring_path
 from .mixer_widget import MixerWidget
 from .settings_dialog import SettingsPage
 from .update_dialog import UpdateChecker, UpdateDialog
@@ -1163,7 +1165,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, tr("macOS permissions"),
             tr("If controller input doesn't respond on macOS, check:") + "\n\n"
-            + tr("System Settings > Privacy & Security > Input Monitoring > moum deck") + "\n\n"
+            + (input_monitoring_path() if sys.platform == "darwin"
+               else tr("System Settings > Privacy & Security > Input Monitoring > moum deck")) + "\n\n"
             + tr("See README_ja.md §2 for the full checklist (this needs real-hardware "
                  "verification - see README_ja.md §7 ★VERIFY list)."),
         )

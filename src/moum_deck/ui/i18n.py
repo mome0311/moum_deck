@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from functools import lru_cache
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,17 @@ def translate(text: str) -> str:
     return text
 
 
+_CTRL_SHORTCUT = re.compile(r"\bCtrl\+(Shift\+)?(?=\S)")
+
+
+def platform_shortcut_text(s: str, platform: str | None = None) -> str:
+    """Shortcuts named in help texts as "Ctrl+L" are Cmd+L on macOS (Qt maps the Ctrl of a
+    QKeySequence to the Command key there), so show them the Mac way: "⌘L", "⇧⌘D"."""
+    if (platform or sys.platform) != "darwin" or "Ctrl+" not in s:
+        return s
+    return _CTRL_SHORTCUT.sub(lambda m: "⇧⌘" if m.group(1) else "⌘", s)
+
+
 def tr(text: str, **kw) -> TrStr:
     s = translate(text)
     if kw:
@@ -142,7 +154,7 @@ def tr(text: str, **kw) -> TrStr:
             s = s.format(**kw)
         except (KeyError, IndexError, ValueError):
             logger.debug("bad placeholders in %r", text)
-    return TrStr(s, text, kw)
+    return TrStr(platform_shortcut_text(s), text, kw)
 
 
 def trn(singular: str, plural: str, n: int, **kw) -> TrStr:
@@ -178,7 +190,7 @@ def _render(pair: tuple[str, dict], lang: str) -> str:
             s = s.format(**args)
         except (KeyError, IndexError, ValueError):
             pass
-    return s
+    return platform_shortcut_text(s)
 
 
 def retr(pair: tuple[str, dict]) -> TrStr:
@@ -191,12 +203,14 @@ def retranslate_widgets(old_language: str) -> None:
     buttons / pills, headings, tooltips. A widget whose text was since replaced by something
     else (run-time text) is left alone. Pages that rebuild themselves - Settings, Onboarding,
     Controller Setup - are simply rebuilt by the caller."""
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QWidget
 
     app = QApplication.instance()
     if app is None:
         return
     for w in list(app.allWidgets()):
+        if not isinstance(w, QWidget):     # stale wrapper (PySide6 6.9): see theme_apply.switch_theme
+            continue
         pair = getattr(w, "_tr", None)
         if pair is not None and hasattr(w, "text") and hasattr(w, "setText"):
             expected = _render(pair, old_language)
@@ -212,7 +226,7 @@ def retranslate_widgets(old_language: str) -> None:
         tip_pair = getattr(w, "_tr_tip", None)
         if tip_pair is not None and w.toolTip() == _render(tip_pair, old_language):
             w.setToolTip(retr(tip_pair))
-        w.update()
+        QWidget.update(w)   # not w.update(): see theme_apply.switch_theme (PySide6 6.9 item views)
 
 
 _qt_translator = None

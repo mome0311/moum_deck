@@ -15,6 +15,7 @@ from .errorlog import RateLimitedLog
 from .led_state import MAX_PADS, DeckLedState
 from .midi_mapping import ACTION_CC_MODE, CC_MODE_BIPOLAR, CC_MODE_RELATIVE64, CC_MODE_TRIGGER, MidiMapping, parse_target
 
+_ENUMERATE_LOCK = threading.Lock()
 LED_RESEND_SEC = 2.0   # re-send an unchanged LED this often (device may have reset it)
 
 
@@ -88,10 +89,16 @@ class GenericMidiDriver:
 
     @staticmethod
     def list_ports() -> list[str]:
-        try:
-            return mido.get_input_names()
-        except Exception:  # noqa: BLE001 - no MIDI backend available in this environment
-            return []
+        # Input-port listings never overlap (this is the app's only enumeration call):
+        # python-rtmidi's CoreMIDI backend (macOS) reported a port's name as None while
+        # several controller managers were polling at once, and a None name broke the
+        # device list. Nameless ports are dropped either way.
+        with _ENUMERATE_LOCK:
+            try:
+                names = mido.get_input_names()
+            except Exception:  # noqa: BLE001 - no MIDI backend available in this environment
+                return []
+        return [n for n in names if isinstance(n, str) and n]
 
     # ---- MIDI Learn -----------------------------------------------------
     def start_learning(self, target: str):
