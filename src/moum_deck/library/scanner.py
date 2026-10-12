@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..audio.decode import SUPPORTED_EXTENSIONS
 from .db import LibraryStore
+from .paths import track_file_path
 from .tags import TAG_SCHEMA_VERSION, read_tags as _read_tags
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,7 @@ def retag_store(store: LibraryStore, store_root: Path | None,
         if should_cancel is not None and should_cancel():
             result.cancelled = True
             break
-        path = Path(track.rel_path) if store_root is None else Path(store_root) / track.rel_path
+        path = track_file_path(store_root, track.rel_path)
         try:
             if not path.is_file():
                 result.missing += 1

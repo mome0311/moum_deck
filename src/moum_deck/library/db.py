@@ -21,6 +21,10 @@ from pathlib import Path
 
 from .models import BeatGridRecord, CuePointRecord, LoopRecord, PlaylistInfo, Track
 
+from dataclasses import fields as _dc_fields      # noqa: E402
+
+_TRACK_COLUMNS = frozenset(f.name for f in _dc_fields(Track)) - {"id"}
+
 logger = logging.getLogger(__name__)
 
 # PRAGMA user_version this build writes. Databases created before it was recorded read 0 (and
@@ -352,6 +356,9 @@ class LibraryStore:
     def update_track_fields(self, track_id: int, **fields):
         if not fields:
             return
+        unknown = [k for k in fields if k not in _TRACK_COLUMNS]
+        if unknown:            # column names are part of the SQL text: never anything else
+            raise ValueError(f"unknown track field(s): {', '.join(sorted(unknown))}")
         cols = ", ".join(f"{k} = ?" for k in fields)
         with self._cursor() as cur:
             cur.execute(f"UPDATE tracks SET {cols} WHERE id = ?", (*fields.values(), track_id))

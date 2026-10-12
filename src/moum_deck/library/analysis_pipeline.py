@@ -60,7 +60,8 @@ def analyze_and_store(store: LibraryStore, store_root: Path | None, track: Track
     Pass `loaded` when the caller already decoded this file (e.g. main_window.py's
     track-load path also needs the decoded audio to actually play it) so the file isn't
     decoded twice in a row - full mp3/m4a decode shells out to ffmpeg and is not free."""
-    abs_path = Path(track.rel_path) if store_root is None else Path(store_root) / track.rel_path
+    from .paths import track_file_path
+    abs_path = track_file_path(store_root, track.rel_path)
     if loaded is None:
         try:
             loaded = load_audio(abs_path)

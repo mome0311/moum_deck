@@ -257,12 +257,12 @@ _SVGS = {
 
 
 def _icon_url(kind: str, color: str) -> str:
-    """Path of a small SVG (written once to the temp folder) for a stylesheet `image:url()`;
-    "" when it cannot be written (the rule is then left out and Qt draws its own arrow / tick)."""
-    import tempfile
-
+    """Path of a small SVG (written once to the app-data folder) for a stylesheet `image:url()`;
+    "" when it cannot be written (the rule is then left out and Qt draws its own arrow / tick).
+    Not a fixed name in the temp folder: on a shared temp dir another user could plant it."""
     try:
-        folder = Path(tempfile.gettempdir()) / "moum_deck_ui_icons"
+        from ..library.paths import app_data_dir
+        folder = app_data_dir() / "ui_icons"
         folder.mkdir(exist_ok=True)
         f = folder / f"{kind}_{color.lstrip('#').lower()}.svg"
         if not f.exists():

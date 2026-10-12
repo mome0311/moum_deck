@@ -7,6 +7,17 @@ from pathlib import Path
 
 from .models import Track
 
+# a cell starting with one of these is run as a formula by spreadsheet apps (CSV injection);
+# a leading apostrophe keeps it plain text
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _cell(value):
+    if isinstance(value, str) and value.startswith(_FORMULA_START):
+        return "'" + value
+    return value
+
+
 CSV_COLUMNS = ["title", "artist", "album", "genre", "bpm", "musical_key", "rating", "duration_sec", "file_format"]
 
 
@@ -16,4 +27,4 @@ def export_tracks_csv(tracks: list[Track], path: Path):
         writer = csv.writer(f)
         writer.writerow(CSV_COLUMNS)
         for t in tracks:
-            writer.writerow([getattr(t, col) for col in CSV_COLUMNS])
+            writer.writerow([_cell(getattr(t, col)) for col in CSV_COLUMNS])

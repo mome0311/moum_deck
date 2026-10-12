@@ -536,7 +536,7 @@ def _ps_quote(text: str) -> str:
 
 
 def silent_update_script(installer: Path | str, wait_pid: int, relaunch: str | None,
-                         log_path: Path | str | None = None) -> str:
+                         log_path: Path | str | None = None, sha256: str = "") -> str:
     """PowerShell for the helper that finishes an update after moum deck has quit: wait for
     this process to exit (its files are then free), run the installer without its wizard and
     wait for it, then start the (updated) app again. A failed or cancelled installation still
@@ -547,17 +547,28 @@ def silent_update_script(installer: Path | str, wait_pid: int, relaunch: str | N
     lines = [
         "$ErrorActionPreference = 'SilentlyContinue'",
         f"Wait-Process -Id {int(wait_pid)} -Timeout 120",
-        f"Start-Process -FilePath {_ps_quote(installer)} -ArgumentList {', '.join(_ps_quote(a) for a in args)} -Wait",
     ]
+    want = expected_sha256(sha256) if sha256 else ""
+    if want and re.fullmatch(r"[0-9a-f]{64}", want):
+        # the file sat in the temp folder while moum deck closed: run it only if it is still
+        # exactly the verified download (else: no install, the app starts again unchanged)
+        lines.append(f"if ((Get-FileHash -Algorithm SHA256 -LiteralPath {_ps_quote(installer)}).Hash -eq "
+                     f"{_ps_quote(want.upper())}) {{")
+        lines.append(f"Start-Process -FilePath {_ps_quote(installer)} -ArgumentList "
+                     f"{', '.join(_ps_quote(a) for a in args)} -Wait")
+        lines.append("}")
+    else:
+        lines.append(f"Start-Process -FilePath {_ps_quote(installer)} -ArgumentList "
+                     f"{', '.join(_ps_quote(a) for a in args)} -Wait")
     if relaunch:
         lines.append(f"Start-Process -FilePath {_ps_quote(relaunch)}")
     return "\n".join(lines)
 
 
-def _start_silent_update(installer: Path, relaunch: str | None) -> bool:
+def _start_silent_update(installer: Path, relaunch: str | None, sha256: str = "") -> bool:
     """Start the hidden PowerShell helper (detached: it outlives this process)."""
     import base64
-    script = silent_update_script(installer, os.getpid(), relaunch, installer.with_suffix(".log"))
+    script = silent_update_script(installer, os.getpid(), relaunch, installer.with_suffix(".log"), sha256)
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     subprocess.Popen(                                                   # noqa: S603,S607
@@ -584,7 +595,7 @@ def launch_installer(path: Path | str, expected_digest: str = "", relaunch: str 
         if sys.platform.startswith("win"):
             if p.suffix.lower() == ".exe" and is_inno_setup(p):
                 try:
-                    return _start_silent_update(p, relaunch)
+                    return _start_silent_update(p, relaunch, expected_digest)
                 except OSError:
                     logger.exception("update: silent install helper did not start; opening the installer")
             os.startfile(str(p))                      # noqa: S606 - a file we just downloaded and verified

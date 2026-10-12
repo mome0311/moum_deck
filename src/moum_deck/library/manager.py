@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .db import LibraryStore, open_store
 from .models import Track
-from .paths import local_library_db_path, usb_store_db_path
+from .paths import local_library_db_path, track_file_path, usb_store_db_path
 
 
 @dataclass
@@ -22,7 +22,7 @@ class ResolvedTrack:
 
     @property
     def abs_path(self) -> Path:
-        return Path(self.track.rel_path) if self.store_root is None else self.store_root / self.track.rel_path
+        return track_file_path(self.store_root, self.track.rel_path)
 
 
 class BrowseRows:

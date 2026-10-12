@@ -113,7 +113,9 @@ def _decode_via_ffmpeg(path: Path, target_samplerate: int) -> tuple[np.ndarray, 
             f"ffmpeg not found on PATH; required to decode {path.suffix} files (install ffmpeg and restart moum deck)"
         )
     cmd = [
-        "ffmpeg", "-v", "error", "-i", str(path),
+        # "file:" makes ffmpeg treat it as a local file whatever the name looks like
+        # (otherwise a name such as "concat:..." or "http..." picks another protocol)
+        "ffmpeg", "-nostdin", "-v", "error", "-i", "file:" + str(path),
         "-f", "f32le", "-ac", "2", "-ar", str(target_samplerate), "-",
     ]
     try:
