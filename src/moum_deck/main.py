@@ -68,6 +68,8 @@ def main() -> int:
     splash.set_status("Starting...")
     # the v4 layout is designed for a full 1920x1080 screen
     window.showMaximized()
+    from .ui.app_icon import set_window_relaunch_info
+    set_window_relaunch_info(int(window.winId()))   # taskbar menu: "moum deck", not "Python"
     splash.finish_after_min_time(window)
     # the splash is gone: now show what went wrong while starting (audio device errors were
     # queued - a box behind the always-on-top splash looked like a hang), then the first-run

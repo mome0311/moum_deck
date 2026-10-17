@@ -232,3 +232,25 @@ def test_fresh_app_data_is_not_done_and_flag_round_trips():
 
 def _idx(combo, data):
     return next((i for i in range(combo.count()) if tuple(combo.itemData(i) or ()) == data), -1)
+
+
+def test_next_keeps_the_focus_in_the_window_and_makes_no_extra_windows(qtbot):
+    """macOS: pressing Next jumped from the full-screen window to the desktop. The rebuilt
+    page must not detach the pressed button into a window of its own, and the focus must
+    stay inside the page."""
+    from PySide6.QtWidgets import QApplication
+    from moum_deck.config import AppSettings
+    from moum_deck.ui.onboarding import OnboardingPage
+    page = OnboardingPage(AppSettings(), None)
+    qtbot.addWidget(page)
+    page.show()
+    before = set(QApplication.topLevelWidgets())
+    for _ in range(4):
+        old = page.next_button
+        old.setFocus()
+        page.go_next()
+        assert not old.isWindow()                         # not turned into a top-level window
+        focus = QApplication.focusWidget()
+        assert focus is None or focus is page or page.isAncestorOf(focus)
+    new_windows = [w for w in QApplication.topLevelWidgets() if w not in before and w.isVisible()]
+    assert new_windows == []

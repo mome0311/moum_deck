@@ -6,7 +6,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QAbstractButton, QFrame, QHBoxLayout, QLabel, QSizePolicy, QWidget,
+    QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QSizePolicy, QWidget,
 )
 
 from . import theme
@@ -596,6 +596,17 @@ def dispose(widget: QWidget | None):
     its old position over the rebuilt layout), detach it, then delete it."""
     if widget is None:
         return
+    # Keep the keyboard focus inside the window (e.g. the "Next" button that started this
+    # rebuild): on macOS a full-screen window whose focus widget leaves it lets the system
+    # switch to another Space - pressing Next in the setup guide jumped to the desktop.
+    focus = QApplication.focusWidget()
+    if focus is not None and (focus is widget or widget.isAncestorOf(focus)):
+        host = widget.parentWidget()
+        if host is not None:
+            host.setFocus(Qt.OtherFocusReason)
+        else:
+            focus.clearFocus()
     widget.hide()
-    widget.setParent(None)
+    # no setParent(None): that briefly turned the widget into a window of its own (the same
+    # macOS Space switch); hidden, it no longer paints, and deleteLater removes it
     widget.deleteLater()

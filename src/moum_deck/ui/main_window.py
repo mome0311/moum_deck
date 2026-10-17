@@ -714,12 +714,12 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction(tr("Start / stop recording"), self._toggle_recording)
         file_menu.addSeparator()
-        file_menu.addAction(tr("Exit"), self.close)
+        self.exit_action = file_menu.addAction(tr("Exit"), self.close)
 
         edit_menu = menu_bar.addMenu(tr("&Edit"))
         edit_menu.addAction(tr("Controller Setup..."), self._open_controller_setup_dialog)
         edit_menu.addAction(tr("Key Config..."), self._open_key_config_dialog)
-        edit_menu.addAction(tr("Settings..."), self._open_settings_dialog)
+        self.settings_action = edit_menu.addAction(tr("Settings..."), self._open_settings_dialog)
 
         workspace_menu = menu_bar.addMenu(tr("&Workspace"))
         self.deck_layout_actions: dict[str, object] = {}
@@ -760,8 +760,24 @@ class MainWindow(QMainWindow):
         help_menu = menu_bar.addMenu(tr("&Help"))
         help_menu.addAction(tr("Setup guide..."), self.show_onboarding)
         help_menu.addAction(tr("Check for updates..."), self.check_for_updates_now)
-        help_menu.addAction(tr("About moum deck"), self._show_about_dialog)
+        self.about_action = help_menu.addAction(tr("About moum deck"), self._show_about_dialog)
         help_menu.addAction(tr("macOS permissions..."), self._show_macos_permissions_dialog)
+        self._set_menu_roles(menu_bar)
+
+    def _set_menu_roles(self, menu_bar):
+        """macOS moves menu items into the application menu by their text (Qt's default
+        TextHeuristicRole): "Setup guide..." / "Controller Setup..." were taken for
+        "Preferences..." and opened the setup guide. Every item gets an explicit role: only
+        Settings is Preferences (⌘,), About and Exit move to the app menu, nothing else."""
+        from PySide6.QtGui import QAction
+        from PySide6.QtWidgets import QMenu
+
+        for menu in menu_bar.findChildren(QMenu):
+            for action in menu.actions():
+                action.setMenuRole(QAction.MenuRole.NoRole)
+        self.settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
+        self.about_action.setMenuRole(QAction.MenuRole.AboutRole)
+        self.exit_action.setMenuRole(QAction.MenuRole.QuitRole)
 
     def _refresh_clock(self):
         self.header.refresh_clock()

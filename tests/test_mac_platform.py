@@ -173,3 +173,32 @@ def test_itunes_localhost_url_with_double_slash_is_a_plain_posix_path(monkeypatc
     assert itunes_import._file_url_to_path("file://localhost//Users/a/b.mp3") == Path("/Users/a/b.mp3")
     assert itunes_import._file_url_to_path("file:///Users/a/b.mp3") == Path("/Users/a/b.mp3")
     assert itunes_import._file_url_to_path("file://server/share/b.mp3") == Path("//server/share/b.mp3")
+
+
+def test_menu_items_have_explicit_roles_so_mac_does_not_guess(qtbot):
+    """macOS moves menu items into the app menu by their text unless the role is explicit:
+    "Setup guide..." became "Preferences..." and opened the setup guide (human report)."""
+    from PySide6.QtGui import QAction
+    from PySide6.QtWidgets import QMenu
+    from moum_deck.ui.main_window import MainWindow
+    w = MainWindow()
+    qtbot.addWidget(w)
+    try:
+        actions = [a for m in w.menuBar().findChildren(QMenu) for a in m.actions() if not a.isSeparator()]
+        assert actions and all(a.menuRole() != QAction.MenuRole.TextHeuristicRole for a in actions)
+        roles = {a.text(): a.menuRole() for a in actions}
+        prefs = [t for t, r in roles.items() if r == QAction.MenuRole.PreferencesRole]
+        assert prefs == [w.settings_action.text()]                 # only Settings is "Preferences..."
+        assert w.about_action.menuRole() == QAction.MenuRole.AboutRole
+        assert w.exit_action.menuRole() == QAction.MenuRole.QuitRole
+        setup_guide = next(a for a in actions if "Setup guide" in a.text())
+        assert setup_guide.menuRole() == QAction.MenuRole.NoRole
+        w._retranslate("en")                                       # rebuilt menus keep the roles
+        acts = [a for m in w.menuBar().findChildren(QMenu) for a in m.actions() if not a.isSeparator()]
+        assert all(a.menuRole() != QAction.MenuRole.TextHeuristicRole for a in acts if not a.parent() is None)
+        assert w.settings_action.menuRole() == QAction.MenuRole.PreferencesRole
+    finally:
+        w.controller_manager.stop()
+        w.usb_watcher.stop()
+        w.audio_engine.close()
+        w.library.close_all()
