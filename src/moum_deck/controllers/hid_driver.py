@@ -2,11 +2,14 @@
 HidMapping (see hid_mapping.py) instead of a hardcoded per-device byte layout, so any
 HID DJ controller can be used once it has been calibrated in Controller Setup.
 
-Also owns loading the `hid` package itself (and the bundled hidapi.dll on Windows).
+Also owns loading the `hid` package itself (and the bundled hidapi.dll on Windows /
+libhidapi.dylib on macOS).
 """
 from __future__ import annotations
 
+import ctypes
 import functools
+import logging
 import operator
 import os
 import platform
@@ -49,16 +52,67 @@ def _register_bundled_hidapi_dll():
             pass  # older Python without add_dll_directory, or dir already registered
 
 
+BUNDLED_MAC_HIDAPI = Path(__file__).parent / "vendor" / "hidapi" / "macos" / "libhidapi.dylib"
+_preloaded_hidapi = None   # keeps the preloaded macOS library referenced for the process lifetime
+
+
+def _preload_bundled_hidapi_dylib(path: Path = BUNDLED_MAC_HIDAPI):
+    """macOS counterpart of _register_bundled_hidapi_dll. The `hid` package looks the
+    library up by bare name ("libhidapi.dylib"), which only finds a system-wide install
+    (e.g. Homebrew). We bundle a universal2 (x86_64 + arm64) build of hidapi 0.15.0
+    whose install name is "@rpath/libhidapi.dylib"; loading it by absolute path first
+    makes the bare-name lookup in `import hid` resolve to this already-loaded copy
+    (confirmed on macOS 12, Intel). Returns the loaded library, or None."""
+    # ★VERIFY: Apple Silicon (arm64 slice untested), and a copy downloaded with the
+    # quarantine attribute (Gatekeeper may refuse an ad-hoc signed library).
+    global _preloaded_hidapi
+    if sys.platform != "darwin" or not path.is_file():
+        return None
+    try:
+        _preloaded_hidapi = ctypes.CDLL(str(path))
+    except OSError as exc:
+        # e.g. blocked by Gatekeeper/quarantine or a damaged file: `import hid` below may
+        # still find a system-wide hidapi; otherwise HID support is reported unavailable.
+        logging.getLogger(__name__).warning("could not load the bundled hidapi (%s): %s", path.name, exc)
+        return None
+    return _preloaded_hidapi
+
+
 _register_bundled_hidapi_dll()
+_preload_bundled_hidapi_dylib()
 
 try:
     import hid
     HID_AVAILABLE = True
 except (ImportError, OSError):
-    # The native hidapi library may still be missing (macOS/Linux have no bundled copy);
+    # The native hidapi library may still be missing (e.g. Linux has no bundled copy);
     # degrade to "HID controllers unsupported on this machine" rather than crash.
     hid = None
     HID_AVAILABLE = False
+
+
+
+class _DlInfo(ctypes.Structure):
+    _fields_ = [("dli_fname", ctypes.c_char_p), ("dli_fbase", ctypes.c_void_p),
+                ("dli_sname", ctypes.c_char_p), ("dli_saddr", ctypes.c_void_p)]
+
+
+def loaded_hidapi_file() -> str | None:
+    """Diagnostics: the file the native hidapi library was actually loaded from (macOS /
+    Linux, via dladdr), so a check can tell the bundled copy from a system install.
+    None when unknown (Windows, HID unavailable)."""
+    if not HID_AVAILABLE or sys.platform == "win32":
+        return None
+    try:
+        func = ctypes.cast(hid.hidapi.hid_enumerate, ctypes.c_void_p)
+        libc = ctypes.CDLL(None)
+        libc.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
+        info = _DlInfo()
+        if libc.dladdr(func, ctypes.byref(info)) and info.dli_fname:
+            return os.fsdecode(info.dli_fname)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
 
 READ_SIZE = 256  # larger than any report we expect; hidapi returns the actual length
 

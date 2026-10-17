@@ -474,15 +474,46 @@ Help › Check for updates… からやり直すか、リリースのページ�
 
 ## 6. macOS の状況
 
-- コードは macOS を想定して書いていますが（保存先 `~/Library/Application Support/moum_deck/`、`.command` ランチャー、アップデートの `.dmg`/`.pkg` 対応など）、
-  **動作確認と配布は Windows のみ**です。macOS 用の配布ビルドはまだありません。
-- S2 MK3（HID）を使うには、macOS 用の hidapi と「入力監視」の許可が必要になる見込みです。Windows 用 `hidapi.dll` は同梱していますが、
-  macOS 用は同梱していません。hidapi が見つからない場合、HID コントローラーは使えない状態になります（アプリは起動します）。
-  許可の案内は Help › macOS permissions… と Settings の「macOS permissions」にあります。
-- 実機（Mac + S2 MK3 / DDJ-400）、Retina 表示、Intel Mac での連続稼働は未確認です。
-- 配布版を作る場合、署名と公証が済むまでは「開発元を確認できない」と表示されます（右クリック →「開く」）。
+`mac` ブランチで macOS 対応を進めています（配布ビルドはまだありません。ソースから実行します）。
 
----
+- 対象: macOS 12 以降（Intel / Apple Silicon）。macOS 12.7 / Intel で、起動・終了、Core Audio 出力の列挙と選択、
+  S2 MK3 の認識・オープン・LED 出力までを確認済みです。Apple Silicon は未確認です。
+- 起動: Python 3.12 を python.org から入れ、`run_moum_deck.command` をダブルクリックします
+  （初回だけ venv の作成と依存のインストールを行います）。Apple 付属の古い `/usr/bin/python3` は使いません。
+- PySide6: 6.11 系は macOS 13 以上専用のため、`requirements.txt` で **macOS だけ 6.9.3** を入れます（Windows は 6.11.2 のまま）。
+- HID（S2 MK3）: macOS 用 hidapi 0.15.0（universal2、macOS 12 以上）を `src/moum_deck/controllers/vendor/hidapi/macos/` に同梱し、
+  起動時に自動で読み込みます。追加のインストールは不要です。
+- S2 MK3 は Mac では MIDI ポートとしても見えますが、初期設定では MIDI 側は使わない（Devices で Ignore）ため、二重に割り当てられません。
+- 「入力監視」: `.command` から起動した場合、許可の対象は moum deck ではなく **ターミナル** です。
+  macOS 12 では「システム環境設定 › セキュリティとプライバシー › プライバシー › 入力監視」、13 以降は
+  「システム設定 › プライバシーとセキュリティ › 入力監視」。S2 MK3 で本当に必要かは実機確認中です（★VERIFY）。
+- USB メモリ: `/Volumes` 配下のうち、外付けの物理ドライブだけを USB として扱います（.dmg のディスクイメージ、ネットワーク共有、内蔵ボリュームは対象外）。
+- キーボードショートカット: 画面の案内の「Ctrl+L」などは、Mac では「⌘L」と表示され、⌘ キーで操作します。
+- m4a / ALAC には Windows と同じく `ffmpeg` が必要です（Homebrew 等で入れて PATH に追加）。
+- アップデーター、.app / .dmg の作成、署名と公証は未対応です。
+
+### 6-1. Mac での確認用スクリプト
+
+```
+venv/bin/python tools/mac_controller_check.py                 # コントローラー・MIDI・音声出力の確認（音は出しません）
+venv/bin/python tools/mac_controller_check.py --interactive   # さらに30秒間、触った操作を表示
+venv/bin/python tools/mac_smoke_launch.py                     # アプリを画面なしで起動→出力を選択→終了（音は出しません）
+```
+
+テストを音を出さずに流すには:
+
+```
+PYTHONPATH=tests QT_QPA_PLATFORM=offscreen venv/bin/python -m pytest -p silent_audio_plugin
+```
+
+### 6-2. macOS の ★VERIFY 残件
+
+| 箇所 | 確認内容 |
+|---|---|
+| `ui/mac_permissions.py` | S2 MK3 のボタン・ジョグ入力の受信に「入力監視」の許可が要るか |
+| `controllers/hid_driver.py`（同梱 hidapi） | Apple Silicon で読み込めるか。ダウンロード（隔離属性付き）で配った場合に Gatekeeper に止められないか |
+| `audio/engine.py` の出力チャンネル配置 | S2 MK3（4ch）で 1/2 がマスター、3/4 がヘッドホンになるか（Mac での実音確認） |
+| USB メモリ検出 | 実際の USB メモリ・SD カードが認識され、ディスクイメージは無視されるか |
 
 ## 7. 開発者向け
 

@@ -55,6 +55,19 @@ JA_SETTINGS = {
     "Input Monitoring": "入力監視",
     "System Settings › Privacy & Security › Input Monitoring › moum deck":
         "システム設定 › プライバシーとセキュリティ › 入力監視 › moum deck",
+    "Check in System Preferences": "システム環境設定で確認",
+    "System Preferences › Security & Privacy › Privacy › Input Monitoring › moum deck":
+        "システム環境設定 › セキュリティとプライバシー › プライバシー › 入力監視 › moum deck",
+    "System Settings › Privacy & Security › Input Monitoring › Terminal (the app moum deck was started from)":
+        "システム設定 › プライバシーとセキュリティ › 入力監視 › ターミナル（moum deck を起動したアプリ）",
+    "System Preferences › Security & Privacy › Privacy › Input Monitoring › Terminal (the app moum deck was started from)":
+        "システム環境設定 › セキュリティとプライバシー › プライバシー › 入力監視 › ターミナル（moum deck を起動したアプリ）",
+    "macOS: if a HID controller (S2 MK3) does not respond, allow moum deck in System Preferences › Security & Privacy › Privacy › Input Monitoring, then restart the app.":
+        "macOS: HIDコントローラー (S2 MK3) が反応しない場合は、システム環境設定 › セキュリティとプライバシー › プライバシー › 入力監視 で moum deck を許可してから、アプリを再起動してください。",
+    "macOS: if a HID controller (S2 MK3) does not respond, allow Terminal (the app moum deck was started from) in System Settings › Privacy & Security › Input Monitoring, then quit Terminal and start moum deck again.":
+        "macOS: HIDコントローラー (S2 MK3) が反応しない場合は、システム設定 › プライバシーとセキュリティ › 入力監視 でターミナル（moum deck を起動したアプリ）を許可し、ターミナルを終了してから moum deck をもう一度起動してください。",
+    "macOS: if a HID controller (S2 MK3) does not respond, allow Terminal (the app moum deck was started from) in System Preferences › Security & Privacy › Privacy › Input Monitoring, then quit Terminal and start moum deck again.":
+        "macOS: HIDコントローラー (S2 MK3) が反応しない場合は、システム環境設定 › セキュリティとプライバシー › プライバシー › 入力監視 でターミナル（moum deck を起動したアプリ）を許可し、ターミナルを終了してから moum deck をもう一度起動してください。",
     "Devices": "デバイス",
     "Which connected devices moum deck uses as controllers": "コントローラーとして使う接続デバイス",
     "No MIDI or HID controller devices found.": "MIDI / HID コントローラーデバイスが見つかりません。",

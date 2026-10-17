@@ -20,6 +20,7 @@ from ..controllers.manager import DECK_PAIRS
 from ..library.sources import format_when
 from . import i18n, theme
 from .i18n import tip, tr, trn
+from .mac_permissions import input_monitoring_path, settings_app_button_text
 from .widgets import Dot, Pill, dispose, Segment, Tile, TwoLineHeading, hbox, label, small_label
 
 BUFFER_CHOICES = [64, 128, 256, 512, 1024]
@@ -527,11 +528,13 @@ class SettingsPage(QWidget):
         mcl.setSpacing(14)
         mcl.addWidget(_tile_heading(tr("macOS permissions")))
         on_mac = platform.system() == "Darwin"
-        status = Pill(tr("Check in System Settings") if on_mac else tr("Not needed on this OS"), height=22, px=12,
+        status = Pill(settings_app_button_text() if on_mac else tr("Not needed on this OS"), height=22, px=12,
                       variant="secondary", pad=12)
         status.setCursor(Qt.ArrowCursor)
         mcl.addLayout(hbox(label(tr("Input Monitoring"), 16, 600), status, None, spacing=12))
-        mac_path = label(tr("System Settings › Privacy & Security › Input Monitoring › moum deck"), 14, 500, theme.MUTE)
+        mac_path = label(input_monitoring_path() if on_mac
+                         else tr("System Settings › Privacy & Security › Input Monitoring › moum deck"),
+                         14, 500, theme.MUTE)
         mac_path.setWordWrap(True)
         mcl.addWidget(mac_path)
         mcl.addStretch(1)

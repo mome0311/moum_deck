@@ -21,6 +21,7 @@ from PySide6.QtWidgets import QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
 from ..config import AppSettings, ControllerConfig
 from . import theme
 from .i18n import tr, trn
+from .mac_permissions import input_monitoring_hint
 from .settings_dialog import _device_combo, _output_devices
 from .widgets import Dot, Pill, Segment, Tile, TwoLineHeading, dispose, hbox, label, small_label
 
@@ -312,9 +313,7 @@ class OnboardingPage(QWidget):
                               "interfaces often expose a MIDI port too: it is ignored unless you switch it to Use.")))
         self._build_device_list(cl)
         if is_mac():
-            cl.addWidget(_para(tr("macOS: if a HID controller (S2 MK3) does not respond, allow moum deck in "
-                                  "System Settings › Privacy & Security › Input Monitoring, then restart the app."),
-                               14))
+            cl.addWidget(_para(input_monitoring_hint(), 14))
         rescan = Pill(tr("Rescan"), height=34, px=13, variant="dotted", pad=18)
         rescan.clicked.connect(self._rescan)
         cl.addLayout(hbox(rescan, None))

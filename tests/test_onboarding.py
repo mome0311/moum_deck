@@ -201,7 +201,9 @@ def test_configured_settings_do_not_show_the_guide(qtbot):
 
 def test_help_menu_reopens_the_guide(window):
     window.settings.onboarding_done = True
-    help_menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "&Help")
+    # keep the action list referenced: with PySide6 6.9 (macOS 12) the menu wrapper dies with it
+    actions = window.menuBar().actions()
+    help_menu = next(a.menu() for a in actions if a.text() == "&Help")
     action = next(a for a in help_menu.actions() if a.text().startswith("Setup guide"))
     action.trigger()
     assert window.stack.currentWidget() is window.onboarding_page

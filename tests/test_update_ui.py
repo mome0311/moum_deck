@@ -23,6 +23,16 @@ def _release(version="1.4.0"):
                            [updater.Asset("moum-deck-win-setup.exe", 2, f"https://github.com/{REPO}/releases/download/v/s.exe", MZ_DIGEST)])
 
 
+@pytest.fixture(autouse=True)
+def _pick_the_windows_installer(monkeypatch):
+    """The release fixtures above carry a Windows installer only, so pick installers as on
+    Windows whatever OS runs the tests (on macOS nothing would be found; the macOS update
+    flow is covered by test_updater.py's explicit platform="darwin" cases)."""
+    pick = updater.pick_installer_asset
+    monkeypatch.setattr(updater, "pick_installer_asset",
+                        lambda release, platform=None, machine=None: pick(release, platform or "win32", machine))
+
+
 @pytest.fixture
 def window(qtbot, monkeypatch):
     monkeypatch.setenv(updater.ENV_REPO, REPO)
@@ -296,7 +306,9 @@ def test_manual_check_reports_every_outcome(window, qtbot, monkeypatch):
 
 
 def test_help_menu_has_check_for_updates(window):
-    help_menu = [a for a in window.menuBar().actions() if a.text() == "&Help"][0].menu()
+    # keep the action list referenced: with PySide6 6.9 (macOS 12) the menu wrapper dies with it
+    actions = window.menuBar().actions()
+    help_menu = [a for a in actions if a.text() == "&Help"][0].menu()
     assert "Check for updates..." in [a.text() for a in help_menu.actions()]
 
 
