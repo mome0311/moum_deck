@@ -34,11 +34,13 @@ if errorlevel 1 (
     goto :end
 )
 
-python -c "import PySide6, hid" >nul 2>nul
+rem "hid" is not checked here: it needs the bundled hidapi.dll, which moum deck adds to the
+rem DLL search path itself, so a bare "import hid" always fails and forced a reinstall.
+python -c "import PySide6, numpy, scipy, soundfile, sounddevice, mutagen, mido, psutil" >nul 2>nul
 if errorlevel 1 (
     echo [moum deck] Installing dependencies from requirements.txt...
     echo [moum deck] This can take a few minutes the first time.
-    pip install -r requirements.txt
+    python -m pip install -r requirements.txt
     if errorlevel 1 (
         echo.
         echo [moum deck] Full dependency install failed - see the messages above.
@@ -48,14 +50,14 @@ if errorlevel 1 (
         echo [moum deck] work, but MIDI controllers will be unavailable until that is
         echo [moum deck] resolved - see README_ja.md.
         echo.
-        pip install -r requirements-nomidi.txt
+        python -m pip install -r requirements-nomidi.txt
         if errorlevel 1 (
             echo.
             echo [moum deck] That also failed - retrying with a minimal core package set.
             echo [moum deck] Both MIDI and HID controller support will be unavailable
             echo [moum deck] until that is resolved - see README_ja.md.
             echo.
-            pip install -r requirements-core.txt
+            python -m pip install -r requirements-core.txt
             if errorlevel 1 (
                 echo [moum deck] ERROR: Core dependency install also failed. See the messages above.
                 goto :end

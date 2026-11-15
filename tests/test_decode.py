@@ -37,8 +37,9 @@ def test_unsupported_extension_raises(tmp_path):
         load_audio(path)
 
 
-@pytest.mark.skipif(not ffmpeg_available(), reason="ffmpeg not installed on this machine")
 def test_ffmpeg_path_available_when_ffmpeg_present():
+    if not ffmpeg_available():     # decided while the test runs: the lookup includes moum deck's own app-data folder
+        pytest.skip("ffmpeg not installed on this machine")
     # Presence check only; a real mp3/m4a decode round-trip needs a real sample file
     # and is exercised manually per README_ja.md's real-machine checklist.
     assert ffmpeg_available()

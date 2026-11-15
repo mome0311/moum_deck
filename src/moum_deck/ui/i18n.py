@@ -80,7 +80,7 @@ def system_language() -> str:
 
 # short texts that are messages / instructions (translated), not labels (kept English)
 _SHORT_MESSAGES = frozenset({
-    "Recording saved: {path}", "USB drive removed", "Cancelling...",
+    "Recording saved: {path}", "Recording saved (audio only): {path}", "USB drive removed", "Cancelling...",
     "Scanning  counting files...", "Importing  reading library file...", "Reading tags  starting...",
     "Import cancelled: {n} tracks", "Import finished: {n} tracks",
     "Analysis cancelled: {n} analysed", "Analysis finished: {n} analysed", ", {k} failed",
@@ -92,6 +92,7 @@ _SHORT_MESSAGES = frozenset({
     "No controller found yet", "Playing a short tone…", "Could not play: {exc}",
     "No controller connected", "You're all set", "Have a good set", "None connected yet",
     "Not added yet", "Recording to {path}",
+    "Recording saved", "Audio: {path}", "Video: {path}", "Show in Explorer", "Show in Finder",
     "this computer", "the USB drive",   # inserted into a translated sentence
 })
 

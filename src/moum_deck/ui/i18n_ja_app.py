@@ -54,6 +54,15 @@ JA_MAIN = {
         "詳しいチェックリストは README_ja.md §2 を参照してください (実機での確認が必要です - README_ja.md §7 の★VERIFY 一覧を参照)。",
     "Save recording as": "録音を保存",
     "Recording saved: {path}": "録音を保存しました: {path}",
+    "Recording saved": "録音を保存しました",
+    "Audio: {path}": "音声: {path}",
+    "Video: {path}": "映像: {path}",
+    "Show in Explorer": "エクスプローラーで開く",
+    "Show in Finder": "Finder で表示",
+    "Recording saved (audio only): {path}": "録音を保存しました (音声のみ): {path}",
+    "Recording audio and video to {path}": "音声と映像を録画中: {path}",
+    "Recording audio only (video is off in Rec settings): {path}":
+        "音声のみを録音中 (録画設定で映像がオフです): {path}",
     "dropped {n} blocks": "{n}ブロック欠落",
     "error: {msg}": "エラー: {msg}",
     "Recording: {problems}": "録音: {problems}",
@@ -67,6 +76,13 @@ JA_MAIN = {
     "Could not read {mount}: {exc}": "{mount}を読み込めません: {exc}",
     "USB drive removed": "USBドライブが取り外されました",
     "The library database could not be used: {detail}": "ライブラリのデータベースを使用できませんでした: {detail}",
+    "The library database is damaged and could not be set aside, possibly because another app "
+    "such as moum player has it open. Quit that app and restart moum deck. Until then a temporary "
+    "library is used and changes are not saved.\n\n{detail}":
+        "ライブラリのデータベースが壊れていますが、退避できませんでした。moum playerなど他のアプリが"
+        "データベースを開いている可能性があります。そのアプリを終了してからmoum deckを起動し直してください。"
+        "それまでは一時的なライブラリを使うため、変更は保存されません。\n\n{detail}",
+    "Scanning a folder another app added: {path}": "他のアプリが追加したフォルダをスキャンしています: {path}",
     "{mount} was written by a newer moum deck. It can be read, but update this app to be safe.":
         "{mount}は新しいバージョンのmoum deckで作成されています。読み込めますが、安全のためアプリを更新してください。",
     "The library was written by a newer moum deck. It can be read, but update this app to be safe.":

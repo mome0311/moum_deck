@@ -9,6 +9,7 @@ from PySide6.QtGui import QDrag, QFontMetrics, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
 from . import theme
+from .library_watch import drag_in_progress
 from .library_widget import DECK_MIME_TYPE
 from .widgets import _qc
 
@@ -58,7 +59,8 @@ def start_deck_drag(source: QWidget, deck_id: str, letter: str, title: str, acce
     pm = _drag_pixmap(source, letter, title, accent)
     drag.setPixmap(pm)
     drag.setHotSpot(QPoint(16, 16))
-    drag.exec(Qt.CopyAction)
+    with drag_in_progress():          # no library reload from another process mid-drag
+        drag.exec(Qt.CopyAction)
 
 
 class DeckDragFilter(QObject):

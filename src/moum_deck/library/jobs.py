@@ -111,7 +111,7 @@ def import_itunes_tracks(store: LibraryStore, itunes_tracks: Sequence, progress:
             genre=t.genre, year=t.year, duration_sec=t.duration_sec, bpm=t.bpm,
             rating=t.rating, added_at="", file_format=t.path.suffix.lower().lstrip("."),
             file_added_at=t.date_added,
-        ))
+        ), release_tags=False)   # iTunes has no label / catalog no: keep what a tag scan stored
         if t.date_added:   # iTunes knows when the song was added: it wins over the file date
             store.update_track_fields(track_id, file_added_at=t.date_added)
         result.imported += 1

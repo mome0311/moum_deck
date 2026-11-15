@@ -61,9 +61,49 @@ def is_under(file_path: str, folder: str) -> bool:
     return _norm(file_path).startswith(_folder_prefix(folder))
 
 
+def find_folder_source(store: LibraryStore, folder, exclude_id: int | None = None) -> dict | None:
+    """The recorded folder source that is `folder` written another way (case, slashes, a
+    trailing separator: compared as _norm), or None."""
+    key = _norm(str(folder))
+    for row in store.list_source_rows():
+        if row["kind"] == KIND_FOLDER and row["id"] != exclude_id and row["path"] and _norm(row["path"]) == key:
+            return row
+    return None
+
+
+def canonical_folder(folder) -> str:
+    """`folder` as moum deck writes it (str(Path)), with each existing component in the case it
+    has on disk (Windows: a path registered as _norm() is all lower case). Track rel_paths are
+    built from the scanned folder's spelling, so scanning a lower-cased path would add the same
+    files a second time next to rows a scan of the real spelling made. Components that cannot
+    be read are kept as given."""
+    path = os.path.normpath(str(folder))
+    if os.name != "nt":
+        return str(Path(path))
+    drive, rest = os.path.splitdrive(path)
+    if len(drive) == 2 and drive[1] == ":":
+        drive = drive.upper()
+    current = drive + os.sep if drive else ""
+    parts = [p for p in rest.split(os.sep) if p]
+    for i, part in enumerate(parts):
+        try:
+            with os.scandir(current or ".") as it:
+                match = next((e.name for e in it if os.path.normcase(e.name) == os.path.normcase(part)), None)
+        except OSError:
+            match = None
+        if match is None:
+            return str(Path(current, *parts[i:]))
+        current = os.path.join(current, match)
+    return str(Path(current or path))
+
+
 # ---- recording -------------------------------------------------------------------------
 def record_folder(store: LibraryStore, folder) -> int:
-    """Register `folder` as a source (idempotent); returns its id."""
+    """Register `folder` as a source (idempotent, also for the same folder written another
+    way - e.g. registered by moum player in _norm() form); returns its id."""
+    existing = find_folder_source(store, folder)
+    if existing is not None:
+        return existing["id"]
     return store.upsert_source(KIND_FOLDER, normalise_folder(folder))
 
 
@@ -74,6 +114,68 @@ def record_itunes(store: LibraryStore, xml_path) -> int:
 def finish_source(store: LibraryStore, source_id: int):
     """A scan / import ran to the end: stamp the time (a cancelled one keeps the old stamp)."""
     store.mark_source_scanned(source_id)
+
+
+# ---- folders another program registered (moum player, D6) --------------------------------
+# moum player registers the folders it imports music into with
+#   INSERT OR IGNORE INTO library_sources (kind, path) VALUES ('folder', <path>)
+# and moum deck scans each such folder once, by itself. Which rows were already looked at is a
+# cursor in `meta` (library_sources ids only grow: AUTOINCREMENT), so a folder registered while
+# moum deck was not running is picked up at its next start, and nothing is scanned twice.
+_META_SOURCE_CURSOR = "sources_seen_max_id"
+
+
+def init_source_cursor(store: LibraryStore) -> bool:
+    """First run with this feature: every source recorded so far counts as already handled
+    (they are moum deck's own, or were there before the agreement). True when it was set now."""
+    if store.get_meta(_META_SOURCE_CURSOR) != "":
+        return False
+    store.set_meta(_META_SOURCE_CURSOR, str(store.max_source_id()))
+    return True
+
+
+@dataclass
+class ExternalFolderCheck:
+    scan: dict | None = None                                  # source row to scan now (cursor is past it)
+    duplicates: list[dict] = field(default_factory=list)      # rows removed: same folder as an older source
+    skipped: list[dict] = field(default_factory=list)         # handled without a scan (unavailable, ...)
+
+
+def next_external_folder(store: LibraryStore, own_ids=frozenset()) -> ExternalFolderCheck:
+    """Walk the sources added since the cursor, oldest first, and stop at the first folder that
+    should be scanned. `own_ids`: sources moum deck itself recorded this session (scanned by
+    their own job). A new row that is an existing folder written another way (_norm) is a
+    double registration: it is deleted (a folder source owns no source_tracks rows, so nothing
+    else goes with it) and not scanned. Rows already scanned (last_scanned set), imports and
+    folders that do not exist right now are passed over. The cursor moves past every row
+    handled - including the one returned, so the caller must start its scan right away."""
+    out = ExternalFolderCheck()
+    if init_source_cursor(store):
+        return out
+    try:
+        cursor = int(store.get_meta(_META_SOURCE_CURSOR, "0") or 0)
+    except ValueError:
+        cursor = store.max_source_id()
+    start = cursor
+    rows = [r for r in store.list_source_rows() if r["id"] > cursor]     # ORDER BY id
+    for row in rows:
+        cursor = row["id"]
+        if row["id"] in own_ids or row["kind"] != KIND_FOLDER or not row["path"] or row["last_scanned"]:
+            out.skipped.append(row)
+            continue
+        twin = find_folder_source(store, row["path"], exclude_id=row["id"])
+        if twin is not None and twin["id"] < row["id"]:
+            store.delete_source_row(row["id"])
+            out.duplicates.append(row)
+            continue
+        if not Path(row["path"]).is_dir():
+            out.skipped.append(row)          # unplugged drive / typo: Settings > Library shows it as missing
+            continue
+        out.scan = row
+        break
+    if cursor != start:                  # nothing moved: no write lock to wait for
+        store.set_meta(_META_SOURCE_CURSOR, str(cursor))
+    return out
 
 
 # ---- reading ---------------------------------------------------------------------------

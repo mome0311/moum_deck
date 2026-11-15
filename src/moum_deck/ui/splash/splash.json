@@ -1,17 +1,28 @@
 {
   "show_version": true,
   "show_status": true,
-  "text_color": "#ffffff",
-  "status_color": "#e7e7e7",
-  "version_pos": [
-    40,
-    327.9
-  ],
-  "status_pos": [
-    40,
-    350.7
-  ],
-  "font_size": 12,
+  "show_progress": true,
+  "show_db": true,
+  "text_color": "#f1ede8",
+  "status_color": null,
+  "muted_color": "#ada59c",
+  "bar_rect": [40, 241, 480, 5],
+  "bar_radius": 2.5,
+  "bar_bg": "#3b3733",
+  "bar_fill": "#f1ede8",
+  "status_pos": [40, 270],
+  "percent_pos": [520, 270],
+  "db_dot": [43.5, 303, 3.5],
+  "db_colors": {
+    "connecting": "#57514b",
+    "connected": "#3cc4b8",
+    "offline": "#ff6b5e"
+  },
+  "db_text_pos": [55, 307],
+  "version_pos": [520, 307],
+  "font_size": 13,
+  "small_font_size": 11,
+  "live_opacity": 0.9,
   "min_seconds": 3.0,
   "linger_seconds": 1.5
 }

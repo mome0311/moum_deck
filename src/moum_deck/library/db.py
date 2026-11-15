@@ -12,7 +12,9 @@ store never contains an absolute, machine-specific path.
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -32,6 +34,15 @@ logger = logging.getLogger(__name__)
 # written by a newer moum deck - it is opened anyway (the tables only ever grew), but flagged
 # (LibraryStore.newer_schema) so the UI can say so.
 SCHEMA_VERSION = 1
+
+# How long a statement waits for another connection's lock before "database is locked".
+# The same 5 s the connection always had (sqlite3.connect(timeout=5.0)); named so the
+# data_version poll can restore it after its own no-wait read.
+BUSY_TIMEOUT_MS = 5000
+# wal_checkpoint(TRUNCATE) on close waits at most this long for another process's readers
+# (moum player) - quitting must not hang; an unfinished checkpoint loses nothing (the -wal
+# file keeps the changes and the next connection to close checkpoints them).
+CLOSE_CHECKPOINT_TIMEOUT_MS = 1000
 
 
 class LibraryOpenError(Exception):
@@ -144,6 +155,18 @@ CREATE TABLE IF NOT EXISTS source_tracks (
 );
 """
 
+# tracks columns added for moum player interop (R3), in this order, after file_added_at
+RELEASE_COLUMNS = ("album_artist", "label", "catalog_no")
+
+# moum player (R2) writes a row here after it rewrote a file's tags (INSERT OR REPLACE, one short
+# transaction); moum deck re-reads the tag columns of exactly those files when it notices the
+# external commit, then deletes the rows it handled. rel_path is spelt as in tracks.rel_path.
+RESCAN_REQUESTS_SQL = """CREATE TABLE IF NOT EXISTS rescan_requests (
+    rel_path TEXT PRIMARY KEY,
+    requested_at TEXT NOT NULL,
+    source TEXT DEFAULT 'player'
+)"""
+
 # Additive indexes (CREATE IF NOT EXISTS: an existing database gets them on its next open).
 # Sorting / search columns of `tracks`, and the foreign-key columns that deleting a track or a
 # playlist has to look up (without them every cascade scans the whole child table).
@@ -173,64 +196,210 @@ def _is_corruption(exc: sqlite3.Error) -> bool:
     return isinstance(exc, sqlite3.DatabaseError) and not isinstance(exc, sqlite3.OperationalError)
 
 
+# Windows refuses to rename a file another process has open (moum player reading the same
+# local library): ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION. quarantine_db_files retries
+# that for a few seconds - the other program may close it - before giving up.
+QUARANTINE_RETRY_SEC = 5.0
+QUARANTINE_RETRY_INTERVAL_SEC = 0.2
+_SHARING_VIOLATION_WINERRORS = (32, 33)
+
+
+class DatabaseInUseError(OSError):
+    """A damaged database could not be moved aside because another program (moum player, ...)
+    keeps it open."""
+
+
+def _is_sharing_violation(exc: OSError) -> bool:
+    return getattr(exc, "winerror", None) in _SHARING_VIOLATION_WINERRORS
+
+
+def _replace_retrying(src: Path, dst: Path, deadline: float):
+    """src.replace(dst), retried while Windows reports the file as open elsewhere."""
+    while True:
+        try:
+            src.replace(dst)
+            return
+        except OSError as exc:
+            if not _is_sharing_violation(exc) or time.monotonic() >= deadline:
+                raise
+        time.sleep(QUARANTINE_RETRY_INTERVAL_SEC)
+
+
 def quarantine_db_files(db_path: Path) -> Path:
     """Move a damaged database (and its -wal / -shm / -journal side files) aside as
-    `<name>.corrupt-<time>` so a fresh one can be created without losing the evidence."""
+    `<name>.corrupt-<time>` so a fresh one can be created without losing the evidence.
+    While another process holds the file open (Windows: sharing violation) the move is
+    retried for up to QUARANTINE_RETRY_SEC; still held -> DatabaseInUseError."""
     stamp = time.strftime("%Y%m%d-%H%M%S")
     target = db_path.with_name(f"{db_path.name}.corrupt-{stamp}")
     n = 1
     while target.exists():
         n += 1
         target = db_path.with_name(f"{db_path.name}.corrupt-{stamp}-{n}")
-    db_path.replace(target)
+    deadline = time.monotonic() + QUARANTINE_RETRY_SEC
+    try:
+        _replace_retrying(db_path, target, deadline)
+    except OSError as exc:
+        if _is_sharing_violation(exc):
+            raise DatabaseInUseError(exc.errno, f"{db_path.name} is open in another program ({exc})") from exc
+        raise
     for suffix in ("-wal", "-shm", "-journal"):
         side = db_path.with_name(db_path.name + suffix)
         try:
             if side.exists():
-                side.replace(target.with_name(target.name + suffix))
+                _replace_retrying(side, target.with_name(target.name + suffix), deadline)
         except OSError:
             pass
     return target
 
 
-def open_store(db_path: Path, allow_recreate: bool = True) -> tuple["LibraryStore", str]:
+def is_network_path(path: Path | str) -> bool:
+    """True for a database on a network share (UNC path, or a mapped network drive on
+    Windows). WAL needs shared memory between the processes using the file, which a network
+    file system does not provide - such a database keeps the rollback journal. Other OSes:
+    only the UNC form is recognised (a mounted share looks like a local path)."""
+    s = str(path)
+    if s.startswith(("\\\\", "//")):
+        return True
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            drive = os.path.splitdrive(os.path.abspath(s))[0]
+            if drive.startswith(("\\\\", "//")):
+                return True
+            if drive:
+                return ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4    # DRIVE_REMOTE
+        except Exception:  # noqa: BLE001 - unknown: treat as local (the old behaviour is the fallback anyway)
+            return False
+    return False
+
+
+def open_store(db_path: Path, allow_recreate: bool = True, wal: bool = False) -> tuple["LibraryStore", str]:
     """Open `db_path` without ever raising for a bad file: returns (store, problem) where
     `problem` is "" or a one-line description of what was worked around. A damaged database
     is moved aside and replaced by a fresh one (`allow_recreate`; a USB drive's file is left
     alone instead - raises LibraryOpenError); a locked / read-only / unreachable one falls back
-    to an in-memory store for the session (local library only - USB raises LibraryOpenError)."""
+    to an in-memory store for the session (local library only - USB raises LibraryOpenError).
+    `wal`: switch the file to WAL journaling (the local library only - see LibraryStore)."""
     db_path = Path(db_path)
     try:
-        return LibraryStore(db_path), ""
+        return LibraryStore(db_path, wal=wal), ""
     except (sqlite3.Error, OSError) as exc:
         first = exc
+    in_use = False
     if isinstance(first, sqlite3.Error) and _is_corruption(first):
         if not allow_recreate:
             raise LibraryOpenError(f"database is damaged: {first}") from first
         try:
             moved = quarantine_db_files(db_path)
-            return LibraryStore(db_path), f"damaged; kept as {moved.name} and started a new library ({first})"
+            return LibraryStore(db_path, wal=wal), f"damaged; kept as {moved.name} and started a new library ({first})"
+        except DatabaseInUseError as exc2:
+            first, in_use = exc2, True
         except (sqlite3.Error, OSError) as exc2:
             first = exc2
     if not allow_recreate:
         raise LibraryOpenError(f"cannot open database: {first}") from first
     logger.error("library database %s unusable (%s); using a temporary in-memory library", db_path.name, first)
-    return LibraryStore(":memory:"), f"unreadable ({first}); changes will not be saved this session"
+    store = LibraryStore(":memory:")
+    if in_use:
+        # what the user is told (ui: "local_in_use"): another app such as moum player has it open
+        store.damaged_in_use = True
+        return store, (f"damaged, and it could not be moved aside because another app (such as moum player) "
+                       f"has it open ({first}); changes will not be saved this session")
+    return store, f"unreadable ({first}); changes will not be saved this session"
 
 
 class LibraryStore:
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, wal: bool = False):
+        """`wal`: put the file in WAL journal mode (readers and one writer no longer block
+        each other - moum player reads the same local library). Only for the local library
+        on a local disk: a USB drive's store (FAT/exFAT, carried to other machines) and a
+        database on a network share keep the rollback journal. When WAL cannot be turned on
+        (read-only file / medium, another process holding the file) the store simply keeps
+        the mode the file has (`self.wal` tells which)."""
         # ":memory:" = a throw-away store (used when the real file can't be opened at all)
         self.in_memory = str(db_path) == ":memory:"
         self.db_path = Path(str(db_path))
+        self.wal = False
+        self.damaged_in_use = False       # set by open_store: the fallback for a damaged file held open elsewhere
+        self._data_version: int | None = None
         if not self.in_memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(":memory:" if self.in_memory else str(self.db_path),
-                                     check_same_thread=False, timeout=5.0)
+                                     check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000)
         try:
             self._init_schema()
+            # after the schema step: a locked / damaged file has failed by now exactly as
+            # before (no extra wait for the journal-mode switch on the way to the fallback)
+            if wal and not self.in_memory:
+                self._enable_wal()
         except BaseException:
             self._conn.close()
+            raise
+        if not self.in_memory:
+            try:
+                self._data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            except sqlite3.Error:
+                self._data_version = None
+
+    def _enable_wal(self):
+        if is_network_path(self.db_path):
+            logger.info("library database %s is on a network drive; keeping the rollback journal",
+                        self.db_path.name)
+            return
+        try:
+            mode = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+        except sqlite3.Error as exc:            # read-only medium, busy, ...: keep the old mode
+            logger.warning("could not switch %s to WAL (%s); keeping its journal mode", self.db_path.name, exc)
+            return
+        self.wal = str(mode).lower() == "wal"
+        if not self.wal:
+            logger.warning("library database %s stays in %s journal mode", self.db_path.name, mode)
+
+    def _has_column(self, table: str, column: str) -> bool:
+        return column in {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+
+    def _add_column(self, table: str, column: str, decl: str):
+        """ALTER TABLE ... ADD COLUMN, tolerating a second moum deck (or anything else) that
+        added the same column between our PRAGMA table_info and this ALTER: "duplicate column
+        name" is the result we wanted, not a reason to give up on the file."""
+        try:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" in str(exc).lower() and self._has_column(table, column):
+                logger.info("%s.%s was added by another connection at the same time", table, column)
+                return
+            raise
+
+    def _ensure_optional_column(self, table: str, column: str, decl: str) -> bool:
+        """An additive column the code can live without: added when missing; True when it is
+        there afterwards. A file that cannot be written (read-only medium / file) keeps working
+        without it instead of being treated as unusable."""
+        if self._has_column(table, column):
+            return True
+        try:
+            self._add_column(table, column, decl)
+            return True
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower() or "read-only" in str(exc).lower():
+                logger.warning("cannot add %s.%s to %s (%s); working without it", table, column,
+                               self.db_path.name, exc)
+                return False
+            raise
+
+    def _ensure_optional_table(self, table: str, create_sql: str) -> bool:
+        """An additive table the code can live without (see _ensure_optional_column): created
+        when missing; False when a read-only file cannot get it."""
+        if self._conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                              (table,)).fetchone():
+            return True
+        try:
+            self._conn.execute(create_sql)
+            return True
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower() or "read-only" in str(exc).lower():
+                logger.warning("cannot create %s in %s (%s); working without it", table, self.db_path.name, exc)
+                return False
             raise
 
     def _init_schema(self):
@@ -244,19 +413,33 @@ class LibraryStore:
         # (older grids are re-analysed on their next load - see analysis_pipeline).
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(beatgrid)")}
         if "analysis_version" not in cols:
-            self._conn.execute("ALTER TABLE beatgrid ADD COLUMN analysis_version INTEGER DEFAULT 1")
+            self._add_column("beatgrid", "analysis_version", "INTEGER DEFAULT 1")
         # additive migration: the grid as analysed, kept while the user's edited grid is in
         # bpm / first_beat_sec (NULL = the stored grid is the analysed one) - for GRID RESET
         for col in ("analysed_bpm", "analysed_first_beat_sec"):
             if col not in cols:
-                self._conn.execute(f"ALTER TABLE beatgrid ADD COLUMN {col} REAL")
+                self._add_column("beatgrid", col, "REAL")
         # additive migration: track / disc number (album ordering)
         track_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tracks)")}
         for col in ("track_number", "disc_number"):
             if col not in track_cols:
-                self._conn.execute(f"ALTER TABLE tracks ADD COLUMN {col} INTEGER")
+                self._add_column("tracks", col, "INTEGER")
         if "file_added_at" not in track_cols:
-            self._conn.execute("ALTER TABLE tracks ADD COLUMN file_added_at TEXT")
+            self._add_column("tracks", "file_added_at", "TEXT")
+        # additive migration (moum player interop, D4/D5): who recorded a play ('deck' = loaded
+        # onto a deck here, 'player' = played in moum player) and when a playlist last changed.
+        # Appended at the end of the tables, NULL-able / with a DEFAULT, so an older moum deck's
+        # INSERTs (which do not name them) keep working. Only moum deck migrates; a file that
+        # cannot be altered (read-only medium) opens without them (the flags below say so).
+        self.has_history_source = self._ensure_optional_column("play_history", "source", "TEXT DEFAULT 'deck'")
+        self.has_playlist_updated_at = self._ensure_optional_column("playlists", "updated_at", "TEXT")
+        # additive (moum player interop, R3): release tags. Appended at the end of `tracks` with
+        # a DEFAULT, so an older moum deck's INSERTs (which do not name them) keep working.
+        self.has_release_columns = all(
+            [self._ensure_optional_column("tracks", col, "TEXT DEFAULT ''") for col in RELEASE_COLUMNS])
+        # additive (moum player interop, R2): files whose tags another app rewrote; moum deck
+        # re-reads just those (scanner.apply_rescan_requests) and deletes the rows
+        self.has_rescan_requests = self._ensure_optional_table("rescan_requests", RESCAN_REQUESTS_SQL)
         self._conn.executescript(INDEXES)
         if not self.newer_schema and self._conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -277,8 +460,58 @@ class LibraryStore:
         self.tracks_generation = 0     # +1 whenever the set of tracks changed (not for field patches)
 
     def close(self):
+        if not self.closed and self.wal:
+            self._checkpoint_on_close()
         self.closed = True
         self._conn.close()
+
+    def _checkpoint_on_close(self):
+        """Fold the -wal file back into the database and empty it, so a copy of the folder
+        taken after moum deck quits is complete. Bounded: waits at most ~2 s for a background
+        thread of ours and CLOSE_CHECKPOINT_TIMEOUT_MS for another process's readers."""
+        if not self._lock.acquire(timeout=2.0):
+            logger.warning("library busy at close; skipping the WAL checkpoint")
+            return
+        try:
+            self._conn.execute(f"PRAGMA busy_timeout = {CLOSE_CHECKPOINT_TIMEOUT_MS}")
+            busy, _log, _done = self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy:
+                logger.info("WAL checkpoint at close was blocked by another reader; "
+                            "the changes stay in %s-wal until the next checkpoint", self.db_path.name)
+        except sqlite3.Error as exc:
+            logger.warning("WAL checkpoint at close failed: %s", exc)
+        finally:
+            self._lock.release()
+
+    def poll_external_change(self) -> bool:
+        """True when another connection (another process: moum player, a script) committed to
+        this database since the previous call. Our own writes never count (SQLite's
+        PRAGMA data_version only moves for other connections' commits). Never blocks: if a
+        background thread of ours is using the connection, or the file is locked right now,
+        it answers False and the next call sees the change instead. The caller decides what
+        to reload (invalidate_track_cache() and the views)."""
+        if self.in_memory or self.closed:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self.closed:
+                return False
+            try:
+                self._conn.execute("PRAGMA busy_timeout = 0")
+                version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            except sqlite3.Error:
+                return False
+            finally:
+                try:
+                    self._conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                except sqlite3.Error:
+                    pass
+        finally:
+            self._lock.release()
+        changed = self._data_version is not None and version != self._data_version
+        self._data_version = version
+        return changed
 
     def tracks_generation_now(self) -> int:
         """tracks_generation, with the in-memory list loaded first (a cheap no-op once it is)."""
@@ -309,13 +542,20 @@ class LibraryStore:
             return self._conn.execute(sql, params).fetchall()
 
     # ---- tracks -----------------------------------------------------
-    def upsert_track(self, track: Track) -> int:
+    def upsert_track(self, track: Track, release_tags: bool = True) -> int:
+        """`release_tags=False`: a source that does not know album_artist / label / catalog_no
+        (iTunes) - the columns get their default on INSERT but an existing row keeps its values."""
+        release = self.has_release_columns
+        extra_cols = "".join(f", {c}" for c in RELEASE_COLUMNS) if release else ""
+        extra_set = ("".join(f", {c}=excluded.{c}" for c in RELEASE_COLUMNS)
+                     if release and release_tags else "")
+        extra_vals = tuple(getattr(track, c) or "" for c in RELEASE_COLUMNS) if release else ()
         with self._cursor() as cur:
             cur.execute(
-                """INSERT INTO tracks (rel_path, title, artist, album, genre, year,
+                f"""INSERT INTO tracks (rel_path, title, artist, album, genre, year,
                         duration_sec, bpm, musical_key, rating, comment, added_at,
-                        file_format, bitrate, has_artwork, track_number, disc_number, file_added_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        file_format, bitrate, has_artwork, track_number, disc_number, file_added_at{extra_cols})
+                   VALUES ({",".join("?" * (18 + len(extra_vals)))})
                    ON CONFLICT(rel_path) DO UPDATE SET
                         title=excluded.title, artist=excluded.artist, album=excluded.album,
                         genre=excluded.genre, year=excluded.year,
@@ -325,13 +565,13 @@ class LibraryStore:
                         file_format=excluded.file_format,
                         bitrate=excluded.bitrate, has_artwork=excluded.has_artwork,
                         track_number=excluded.track_number, disc_number=excluded.disc_number,
-                        file_added_at=COALESCE(NULLIF(tracks.file_added_at, ''), excluded.file_added_at)
+                        file_added_at=COALESCE(NULLIF(tracks.file_added_at, ''), excluded.file_added_at){extra_set}
                    """,
                 (track.rel_path, track.title, track.artist, track.album, track.genre,
                  track.year, track.duration_sec, track.bpm, track.musical_key,
                  track.rating, track.comment, track.added_at or _now(),
                  track.file_format, track.bitrate, int(track.has_artwork),
-                 track.track_number, track.disc_number, track.file_added_at or None),
+                 track.track_number, track.disc_number, track.file_added_at or None) + extra_vals,
             )
             row = cur.execute("SELECT * FROM tracks WHERE rel_path = ?", (track.rel_path,)).fetchone()
             self._cache_upsert(row)
@@ -350,6 +590,8 @@ class LibraryStore:
 
     def delete_track(self, track_id: int):
         with self._cursor() as cur:
+            self._touch_playlists(cur, "id IN (SELECT playlist_id FROM playlist_tracks WHERE track_id = ?)",
+                                  (track_id,))
             cur.execute("DELETE FROM tracks WHERE id = ?", (track_id,))
             self._cache_drop()
 
@@ -390,12 +632,14 @@ class LibraryStore:
         are shared: do not modify the list; edit tracks only through update_track_fields."""
         with self._lock:
             if self._tracks_cache is None:
+                release = (", ".join(f"COALESCE({c}, '')" for c in RELEASE_COLUMNS)
+                           if self.has_release_columns else "'', '', ''")
                 rows = self._conn.execute(
                     "SELECT id, rel_path, title, artist, album, genre, year, duration_sec, bpm, musical_key, "
                     "rating, comment, added_at, COALESCE(file_added_at, ''), file_format, bitrate, "
-                    "has_artwork, track_number, disc_number FROM tracks ORDER BY id").fetchall()
+                    f"has_artwork, track_number, disc_number, {release} FROM tracks ORDER BY id").fetchall()
                 # positional (Track's field order) - several times faster than row["name"] lookups
-                self._tracks_cache = [Track(*r[:16], bool(r[16]), r[17], r[18]) for r in rows]
+                self._tracks_cache = [Track(*r[:16], bool(r[16]), *r[17:]) for r in rows]
                 self._tracks_by_id = {t.id: t for t in self._tracks_cache}
                 self.tracks_generation += 1
             return self._tracks_cache
@@ -440,6 +684,7 @@ class LibraryStore:
             has_artwork=bool(row["has_artwork"]),
             track_number=row["track_number"], disc_number=row["disc_number"],
             file_added_at=row["file_added_at"] or "",
+            **({c: row[c] or "" for c in RELEASE_COLUMNS} if self.has_release_columns else {}),
         )
 
     # ---- cue points (F-07) -----------------------------------------------------
@@ -512,9 +757,19 @@ class LibraryStore:
         return (rows[0]["bucket_size"], rows[0]["samplerate"], rows[0]["peaks"]) if rows else None
 
     # ---- playlists (F-14) -----------------------------------------------------
+    def _touch_playlists(self, cur, where: str, params: tuple):
+        """playlists.updated_at = now (ISO UTC) for the rows `where` selects - moum player reads
+        it to see that a playlist changed. Same transaction as the change itself."""
+        if self.has_playlist_updated_at:
+            cur.execute(f"UPDATE playlists SET updated_at = ? WHERE {where}", (_now(), *params))
+
     def create_playlist(self, name: str) -> int:
         with self._cursor() as cur:
-            cur.execute("INSERT INTO playlists (name, created_at) VALUES (?, ?)", (name, _now()))
+            now = _now()
+            if self.has_playlist_updated_at:
+                cur.execute("INSERT INTO playlists (name, created_at, updated_at) VALUES (?, ?, ?)", (name, now, now))
+            else:
+                cur.execute("INSERT INTO playlists (name, created_at) VALUES (?, ?)", (name, now))
             return cur.lastrowid
 
     def delete_playlist(self, playlist_id: int):
@@ -524,14 +779,25 @@ class LibraryStore:
     def rename_playlist(self, playlist_id: int, name: str):
         with self._cursor() as cur:
             cur.execute("UPDATE playlists SET name = ? WHERE id = ?", (name, playlist_id))
+            self._touch_playlists(cur, "id = ?", (playlist_id,))
 
     def set_playlist_tracks(self, playlist_id: int, track_ids: list[int]):
+        """Replace the playlist's contents (adding, removing and reordering all come here)."""
         with self._cursor() as cur:
             cur.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,))
             cur.executemany(
                 "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?,?,?)",
                 [(playlist_id, tid, i) for i, tid in enumerate(track_ids)],
             )
+            self._touch_playlists(cur, "id = ?", (playlist_id,))
+
+    def playlist_updated_at(self, playlist_id: int) -> str | None:
+        """When the playlist last changed (ISO UTC); None when unknown (never changed since the
+        column was added, or the column is missing)."""
+        if not self.has_playlist_updated_at:
+            return None
+        rows = self._query("SELECT updated_at FROM playlists WHERE id = ?", (playlist_id,))
+        return rows[0]["updated_at"] if rows else None
 
     def get_playlist(self, playlist_id: int) -> PlaylistInfo | None:
         """One playlist (name + track ids in playlist order), or None if it does not exist."""
@@ -560,14 +826,31 @@ class LibraryStore:
                              track_ids=members.get(r["id"], [])) for r in rows]
 
     # ---- play history (F-15) -----------------------------------------------------
+    HISTORY_SOURCE_DECK = "deck"        # a track loaded onto a deck here (record_play)
+    HISTORY_SOURCE_PLAYER = "player"    # a track moum player actually played
+
     def record_play(self, track_id: int):
         with self._cursor() as cur:
-            cur.execute("INSERT INTO play_history (track_id, played_at) VALUES (?, ?)", (track_id, _now()))
+            if self.has_history_source:
+                cur.execute("INSERT INTO play_history (track_id, played_at, source) VALUES (?, ?, ?)",
+                            (track_id, _now(), self.HISTORY_SOURCE_DECK))
+            else:
+                cur.execute("INSERT INTO play_history (track_id, played_at) VALUES (?, ?)", (track_id, _now()))
 
-    def get_history(self, limit: int = 200) -> list[tuple[int, str]]:
-        rows = self._query(
-            "SELECT track_id, played_at FROM play_history ORDER BY played_at DESC LIMIT ?", (limit,)
-        )
+    def get_history(self, limit: int = 200, sources: tuple[str, ...] | None = (HISTORY_SOURCE_DECK,)
+                    ) -> list[tuple[int, str]]:
+        """(track_id, played_at), newest first. By default only moum deck's own entries (tracks
+        loaded onto a deck) - what the Recent view always meant; moum player's plays are kept in
+        the same table with source='player'. `sources=None`: every entry. A row without a
+        source (written by something that set it NULL) counts as 'deck'."""
+        if sources is None or not self.has_history_source:
+            rows = self._query(
+                "SELECT track_id, played_at FROM play_history ORDER BY played_at DESC LIMIT ?", (limit,))
+        else:
+            marks = ",".join("?" * len(sources))
+            rows = self._query(
+                f"SELECT track_id, played_at FROM play_history WHERE COALESCE(source, 'deck') IN ({marks}) "
+                "ORDER BY played_at DESC LIMIT ?", (*sources, limit))
         return [(r["track_id"], r["played_at"]) for r in rows]
 
     def beatgrid_states(self) -> dict[int, tuple[int, bool]]:
@@ -592,6 +875,9 @@ class LibraryStore:
             cur.execute("INSERT OR IGNORE INTO library_sources (kind, path) VALUES (?, ?)", (kind, path))
             return cur.execute("SELECT id FROM library_sources WHERE kind = ? AND path = ?",
                                (kind, path)).fetchone()["id"]
+
+    def max_source_id(self) -> int:
+        return self._query("SELECT COALESCE(MAX(id), 0) AS m FROM library_sources")[0]["m"]
 
     def mark_source_scanned(self, source_id: int):
         with self._cursor() as cur:
@@ -645,6 +931,9 @@ class LibraryStore:
                 paths = [r["rel_path"] for r in cur.execute(
                     f"SELECT rel_path FROM tracks WHERE id IN ({marks})", chunk)]
                 cur.executemany("DELETE FROM scan_state WHERE rel_path = ?", [(p,) for p in paths])
+                # playlists losing entries through the cascade below changed too
+                self._touch_playlists(cur, f"id IN (SELECT DISTINCT playlist_id FROM playlist_tracks "
+                                           f"WHERE track_id IN ({marks}))", tuple(chunk))
                 cur.execute(f"DELETE FROM tracks WHERE id IN ({marks})", chunk)
                 removed += cur.rowcount
             self._cache_drop()
@@ -662,3 +951,20 @@ class LibraryStore:
                 "ON CONFLICT(rel_path) DO UPDATE SET mtime=excluded.mtime",
                 (rel_path, mtime),
             )
+
+    # ---- re-read requests from another app (moum player, R2) ---------------------------------
+    def pending_rescan_requests(self) -> list[tuple[str, str]]:
+        """(rel_path, requested_at) of every waiting request, oldest first; [] when the table
+        is not there (read-only file)."""
+        if not self.has_rescan_requests:
+            return []
+        rows = self._query("SELECT rel_path, requested_at FROM rescan_requests ORDER BY requested_at, rel_path")
+        return [(r["rel_path"], r["requested_at"]) for r in rows]
+
+    def clear_rescan_requests(self, handled: list[tuple[str, str]]):
+        """Delete the requests that were handled - only while requested_at is unchanged: a file
+        requested again during the re-read keeps its (newer) row for the next pass."""
+        if not handled or not self.has_rescan_requests:
+            return
+        with self._cursor() as cur:
+            cur.executemany("DELETE FROM rescan_requests WHERE rel_path = ? AND requested_at = ?", handled)

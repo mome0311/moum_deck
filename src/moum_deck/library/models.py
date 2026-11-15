@@ -28,6 +28,12 @@ class Track:
     has_artwork: bool = False
     track_number: int | None = None   # from the tag (e.g. TRCK "3/12" -> 3)
     disc_number: int | None = None
+    # release tags (R3, also written by moum player): ID3 TPE2 / MP4 aART / Vorbis ALBUMARTIST,
+    # TPUB / LABEL / ORGANIZATION, TXXX:CATALOGNUMBER / CATALOGNUMBER. Kept last: all_tracks()
+    # builds Track positionally.
+    album_artist: str = ""
+    label: str = ""
+    catalog_no: str = ""
 
 
 @dataclass

@@ -25,7 +25,10 @@ logger = logging.getLogger(__name__)
 # Bump when the reader learns to extract more (or different) fields: every store is then
 # re-read once in the background (scanner.retag_store / needs_retag).
 # 2 = AIFF/WAV ID3, MP4 atoms and RIFF INFO read natively; album, track and disc number.
-TAG_SCHEMA_VERSION = 3   # 3: file_added_at (file creation date)
+# 3 = file_added_at (file creation date).
+# 4 = album artist, label, catalog number (moum player interop R3). moum player stores
+#     meta.tag_schema in the USB stores it writes: changing this number affects it (CHANGELOG).
+TAG_SCHEMA_VERSION = 4
 
 
 @dataclass
@@ -38,6 +41,9 @@ class Tags:
     track_number: int | None = None
     disc_number: int | None = None
     has_artwork: bool = False
+    album_artist: str = ""
+    label: str = ""
+    catalog_no: str = ""
 
 
 def _text(value) -> str:
@@ -79,9 +85,15 @@ def _from_id3(tags) -> Tags:
         return _text(frames[0]) if frames else ""
     t = Tags(title=get("TIT2"), artist=get("TPE1") or get("TPE2"), album=get("TALB"),
              genre=get("TCON"), year_raw=get("TDRC") or get("TDRL") or get("TDOR") or get("TYER"),
-             track_number=int_prefix(get("TRCK")), disc_number=int_prefix(get("TPOS")))
+             track_number=int_prefix(get("TRCK")), disc_number=int_prefix(get("TPOS")),
+             album_artist=get("TPE2"), label=get("TPUB"), catalog_no=get("TXXX:CATALOGNUMBER"))
     t.has_artwork = bool(tags.getall("APIC"))
     return t
+
+
+# MP4 has no standard atom for these two: the iTunes freeform names Picard / moum player write
+_MP4_LABEL = "----:com.apple.iTunes:LABEL"
+_MP4_CATALOG = "----:com.apple.iTunes:CATALOGNUMBER"
 
 
 def _from_mp4(tags) -> Tags:
@@ -93,7 +105,8 @@ def _from_mp4(tags) -> Tags:
         return int_prefix(v[0][0] if v and isinstance(v[0], tuple) else v)
     return Tags(title=get("\xa9nam"), artist=get("\xa9ART") or get("aART"), album=get("\xa9alb"),
                 genre=get("\xa9gen"), year_raw=get("\xa9day"), track_number=num("trkn"),
-                disc_number=num("disk"), has_artwork=bool(tags.get("covr")))
+                disc_number=num("disk"), has_artwork=bool(tags.get("covr")),
+                album_artist=get("aART"), label=get(_MP4_LABEL), catalog_no=get(_MP4_CATALOG))
 
 
 def _from_vorbis(tags) -> Tags:
@@ -106,7 +119,9 @@ def _from_vorbis(tags) -> Tags:
     return Tags(title=get("title"), artist=get("artist", "albumartist"), album=get("album"),
                 genre=get("genre"), year_raw=get("date", "year"),
                 track_number=int_prefix(get("tracknumber", "track")),
-                disc_number=int_prefix(get("discnumber", "disc")))
+                disc_number=int_prefix(get("discnumber", "disc")),
+                album_artist=get("albumartist", "album artist"), label=get("label", "organization"),
+                catalog_no=get("catalognumber"))
 
 
 def _from_easy(path: Path) -> Tags:
@@ -115,10 +130,14 @@ def _from_easy(path: Path) -> Tags:
         return Tags()
 
     def get(key: str) -> str:
-        return _text(easy.get(key))
+        try:
+            return _text(easy.get(key))
+        except (KeyError, ValueError):     # a key this Easy* wrapper does not know
+            return ""
     return Tags(title=get("title"), artist=get("artist"), album=get("album"), genre=get("genre"),
                 year_raw=get("date"), track_number=int_prefix(get("tracknumber")),
-                disc_number=int_prefix(get("discnumber")))
+                disc_number=int_prefix(get("discnumber")), album_artist=get("albumartist"),
+                label=get("organization"), catalog_no=get("catalognumber"))
 
 
 def _decode_chunk_text(raw: bytes) -> str:
@@ -181,7 +200,7 @@ def _from_riff_chunks(path: Path) -> Tags:
     return t
 
 
-def _extract(path: Path, audio) -> Tags:
+def _extract(path: Path, audio, strict: bool = False) -> Tags:
     tags = getattr(audio, "tags", None) if audio is not None else None
     result = Tags()
     try:
@@ -198,6 +217,8 @@ def _extract(path: Path, audio) -> Tags:
             else:
                 result = _from_easy(path)
     except Exception:  # noqa: BLE001 - a malformed tag must not lose the whole file
+        if strict:
+            raise
         logger.debug("tag parse failed for %s", path.name, exc_info=True)
         result = Tags()
     if path.suffix.lower() in (".wav", ".aif", ".aiff") and not (result.title or result.artist or result.album):
@@ -222,14 +243,19 @@ def file_added_at(path: Path) -> str:
     return datetime.fromtimestamp(stamp, tz=timezone.utc).isoformat()
 
 
-def read_tags(path: Path) -> Track:
-    """Read `path`'s tags into a `Track` (id / rel_path / added_at left for the caller)."""
+def read_tags(path: Path, strict: bool = False) -> Track:
+    """Read `path`'s tags into a `Track` (id / rel_path / added_at left for the caller).
+    `strict`: a mutagen error, a file mutagen does not recognise (File() -> None) or a tag
+    parse error is raised instead of falling back to empty tags (for callers that overwrite
+    stored tags and must not replace them with nothing)."""
     # NOTE: mutagen file objects implement __len__ over their tag count, so a file with
     # no tags (e.g. a plain untagged wav) is falsy even though it loaded fine and has valid
     # `.info`. Must compare to None explicitly, not `if audio`.
     try:
         audio = mutagen.File(path)
     except Exception:  # noqa: BLE001 - unreadable tags still leave a usable file name
+        if strict:
+            raise
         audio = None
         # ... unless the file simply cannot be opened right now (locked by another program,
         # drive gone, permission; mutagen wraps those in its own error type): then fail, so
@@ -237,8 +263,10 @@ def read_tags(path: Path) -> Track:
         # of keeping an empty-tag row forever
         with open(path, "rb"):
             pass
+    if strict and audio is None:
+        raise ValueError(f"mutagen could not read the tags of {path.name}")
     info = audio.info if audio is not None else None
-    tags = _extract(path, audio)
+    tags = _extract(path, audio, strict=strict)
 
     year = None
     if tags.year_raw:
@@ -265,4 +293,7 @@ def read_tags(path: Path) -> Track:
         file_added_at=file_added_at(path),
         track_number=tags.track_number,
         disc_number=tags.disc_number,
+        album_artist=_cap(tags.album_artist),
+        label=_cap(tags.label),
+        catalog_no=_cap(tags.catalog_no),
     )

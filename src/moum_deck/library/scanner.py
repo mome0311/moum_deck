@@ -47,6 +47,91 @@ class RetagResult:
     added_or_updated: list = field(default_factory=list)   # unused; keeps the job summary generic
 
 
+def tag_fields(fresh, release_columns: bool = True) -> dict:
+    """The `tracks` columns that come from a file's tags (what a re-read may overwrite). BPM,
+    key, rating, comment, cues, loops, grid and playlists are never in here.
+    `release_columns`: the store has album_artist / label / catalog_no (R3)."""
+    fields = dict(title=fresh.title, artist=fresh.artist, album=fresh.album, genre=fresh.genre,
+                  year=fresh.year, has_artwork=int(fresh.has_artwork),
+                  track_number=fresh.track_number, disc_number=fresh.disc_number)
+    if release_columns:
+        fields.update(album_artist=fresh.album_artist, label=fresh.label, catalog_no=fresh.catalog_no)
+    return fields
+
+
+def _write_tag_fields(store: LibraryStore, track, fresh):
+    store.update_track_fields(track.id, **tag_fields(fresh, store.has_release_columns))
+    if not track.file_added_at and fresh.file_added_at:   # keep an iTunes date
+        store.update_track_fields(track.id, file_added_at=fresh.file_added_at)
+
+
+# A request whose file keeps failing (broken tags, file stuck open) is dropped after this many
+# failed passes (the window retries about every 45 s, so roughly 4 minutes). Counted in memory
+# per (path, requested_at): a restart counts afresh, a newer request from the player starts over.
+MAX_RESCAN_ATTEMPTS = 5
+_rescan_failures: dict[tuple[str, str], int] = {}
+
+
+def apply_rescan_requests(store: LibraryStore, store_root: Path | None = None,
+                          progress: Callable[[int, int, str], None] | None = None,
+                          should_cancel: Callable[[], bool] | None = None,
+                          yield_sec: float = 0.0) -> RetagResult:
+    """Re-read the tags of the files another app asked for (rescan_requests, R2) - only the
+    tag columns (tag_fields), the same as a rescan of a changed file. The scan_state mtime is
+    brought up to date so the next manual Rescan does not read them again. Requests for paths
+    that are not in the library, or whose file is not there right now, are dropped (a later
+    Rescan still sees a changed file by its mtime). A file that cannot be opened at the moment
+    (still being written) keeps its request and is retried, up to MAX_RESCAN_ATTEMPTS passes,
+    then dropped."""
+    result = RetagResult()
+    requests = store.pending_rescan_requests()
+    live = set(requests)          # failure counts of requests that were replaced / are gone: forget
+    for k in [k for k in _rescan_failures if k not in live]:
+        _rescan_failures.pop(k, None)
+    if not requests:
+        return result
+    handled: list[tuple[str, str]] = []
+    total = len(requests)
+    if progress is not None:
+        progress(0, total, "")
+    for done, (rel_path, requested_at) in enumerate(requests, start=1):
+        if should_cancel is not None and should_cancel():
+            result.cancelled = True
+            break
+        path = track_file_path(store_root, rel_path)
+        track = store.get_track_by_path(rel_path)
+        try:
+            if track is None:
+                logger.info("re-read request for a path not in the library: %s", path.name)
+                handled.append((rel_path, requested_at))
+            elif not path.is_file():
+                result.missing += 1
+                handled.append((rel_path, requested_at))
+            else:
+                mtime = path.stat().st_mtime
+                _write_tag_fields(store, track, _read_tags(path, strict=True))
+                store.set_scan_mtime(rel_path, mtime)
+                result.updated += 1
+                handled.append((rel_path, requested_at))
+                if yield_sec:
+                    time.sleep(yield_sec)
+        except Exception:  # noqa: BLE001 - one bad file must not stop the others; retried next time
+            logger.debug("re-read failed for %s", path.name, exc_info=True)
+            key = (rel_path, requested_at)
+            _rescan_failures[key] = _rescan_failures.get(key, 0) + 1
+            if _rescan_failures[key] >= MAX_RESCAN_ATTEMPTS:
+                logger.warning("giving up re-reading %s after %d failed attempts; request dropped",
+                               path.name, _rescan_failures[key])
+                handled.append((rel_path, requested_at))
+            result.failed += 1
+        if progress is not None:
+            progress(done, total, path.name)
+    for key in handled:
+        _rescan_failures.pop(key, None)
+    store.clear_rescan_requests(handled)
+    return result
+
+
 def retag_store(store: LibraryStore, store_root: Path | None,
                 progress: Callable[[int, int, str], None] | None = None,
                 should_cancel: Callable[[], bool] | None = None,
@@ -71,13 +156,7 @@ def retag_store(store: LibraryStore, store_root: Path | None,
             if not path.is_file():
                 result.missing += 1
             else:
-                fresh = _read_tags(path)
-                store.update_track_fields(
-                    track.id, title=fresh.title, artist=fresh.artist, album=fresh.album,
-                    genre=fresh.genre, year=fresh.year, has_artwork=int(fresh.has_artwork),
-                    track_number=fresh.track_number, disc_number=fresh.disc_number)
-                if not track.file_added_at and fresh.file_added_at:   # keep an iTunes date
-                    store.update_track_fields(track.id, file_added_at=fresh.file_added_at)
+                _write_tag_fields(store, track, _read_tags(path))
                 result.updated += 1
                 if yield_sec:
                     time.sleep(yield_sec)

@@ -114,19 +114,21 @@ def _num8(n: int) -> str:
 
 
 def _default_key(track: Track) -> str:
-    """album -> disc -> track -> title -> artist as one string (blank albums last); cached on
-    the track while those fields keep the same values."""
+    """album -> album artist -> disc -> track -> title -> artist as one string (blank albums
+    last); cached on the track while those fields keep the same values. The album artist keeps
+    two albums of the same name apart without splitting a compilation by track artist."""
     d = track.__dict__
     album = d["album"]
+    album_artist = d.get("album_artist") or ""
     disc, num = d["disc_number"], d["track_number"]
-    sig = (album, d["title"], d["artist"], disc, num)
+    sig = (album, album_artist, d["title"], d["artist"], disc, num)
     cache = d.get("_c")
     if cache is None:
         cache = d["_c"] = {}
     entry = cache.get("default")
     if entry is not None and entry[0] == sig:
         return entry[1]
-    key = ("1" if not (album or "").strip() else "0") + "" + natural_sort_string(album) + ""         + _num8(disc or 1) + "" + _num8(num if num is not None else 10 ** 6) + ""         + natural_sort_string(d["title"]) + "" + natural_sort_string(d["artist"])
+    key = ("1" if not (album or "").strip() else "0") + "" + natural_sort_string(album) + "" + natural_sort_string(album_artist) + ""         + _num8(disc or 1) + "" + _num8(num if num is not None else 10 ** 6) + ""         + natural_sort_string(d["title"]) + "" + natural_sort_string(d["artist"])
     cache["default"] = (sig, key)
     return key
 

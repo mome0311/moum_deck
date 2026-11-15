@@ -218,7 +218,7 @@ def _menu_titles(w):
 
 def test_switching_the_language_updates_the_main_window_live(window):
     w = window
-    assert w.header.settings_button.text() == "Settings"
+    assert w.header.settings_button.toolTip() == "Settings"
     assert _menu_titles(w)[0] == "&File"
     deck = w.deck_widgets["1"]
     assert deck.sync_toggle.text() == "SYNC" and deck.keylock_toggle.text() in ("KEY LOCK", "KEY")
@@ -226,7 +226,7 @@ def test_switching_the_language_updates_the_main_window_live(window):
     w._set_ui_language("ja")
     assert i18n.language() == "ja"
     # buttons, menus, headings and column headers stay English ...
-    assert w.header.settings_button.text() == "Settings"
+    assert w.header.settings_button.toolTip() == "Settings"
     assert _menu_titles(w)[0] == "&File"
     assert deck.sync_toggle.text() == "SYNC"
     assert deck.mode_segment.buttons["loop"].text() in ("LOOP", "Loop")
@@ -240,7 +240,7 @@ def test_switching_the_language_updates_the_main_window_live(window):
     assert AppSettings.load().ui_language == "ja"                # persisted
 
     w._set_ui_language("en")
-    assert w.header.settings_button.text() == "Settings"
+    assert w.header.settings_button.toolTip() == "Settings"
     assert _menu_titles(w)[0] == "&File"
     assert deck.sync_toggle.text() == "SYNC"
     assert w.library_widget.heading._l1 == "Collection"

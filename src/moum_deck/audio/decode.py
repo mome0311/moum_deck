@@ -8,13 +8,14 @@ cache so repeated loads of the same file are fast (see library/analysis_cache.py
 """
 from __future__ import annotations
 
-import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+
+from ..ffmpeg_setup import find_ffmpeg
 
 SUPPORTED_EXTENSIONS = {".mp3", ".m4a", ".alac", ".wav", ".aiff", ".aif", ".flac"}
 _SOUNDFILE_EXTENSIONS = {".wav", ".aiff", ".aif", ".flac"}
@@ -41,10 +42,16 @@ class LoadedTrack:
 
 
 def ffmpeg_available() -> bool:
-    return shutil.which("ffmpeg") is not None
+    return find_ffmpeg() is not None
 
 
 _ffmpeg_cached: bool | None = None
+
+
+def reset_ffmpeg_cache():
+    """ffmpeg was just installed: the next playable_here() looks again."""
+    global _ffmpeg_cached
+    _ffmpeg_cached = None
 
 
 def playable_here(path) -> bool:
@@ -115,7 +122,7 @@ def _decode_via_ffmpeg(path: Path, target_samplerate: int) -> tuple[np.ndarray, 
     cmd = [
         # "file:" makes ffmpeg treat it as a local file whatever the name looks like
         # (otherwise a name such as "concat:..." or "http..." picks another protocol)
-        "ffmpeg", "-nostdin", "-v", "error", "-i", "file:" + str(path),
+        find_ffmpeg() or "ffmpeg", "-nostdin", "-v", "error", "-i", "file:" + str(path),
         "-f", "f32le", "-ac", "2", "-ar", str(target_samplerate), "-",
     ]
     try:

@@ -334,6 +334,9 @@ class SettingsPage(QWidget):
         p.fillRect(self.rect(), QColor(theme.GROUND))
         p.end()
 
+    def show_section(self, n: int):
+        self._show_section(n)
+
     def _show_section(self, n: int):
         self.sections.setCurrentIndex(n)
         for i, item in enumerate(self.nav_items):

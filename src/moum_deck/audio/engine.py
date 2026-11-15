@@ -163,6 +163,12 @@ class Mixer:
         self.channels: dict[str, ChannelStrip] = {d: ChannelStrip(deck=self.decks[d]) for d in deck_ids}
         self.crossfader_positions: dict[str, float] = {}  # pair_id -> position, default 0.0 (center)
         self.crossfader_curve = CrossfaderCurve.SMOOTH
+        # The partner PC's audio (partner/audio.py: PartnerAudio) as one more channel: anything with
+        # `active` and `read(n)`. `remote_cue` puts it in the headphone cue mixes too.
+        self.remote = None
+        self.remote_volume = 0.8
+        self.remote_muted = False
+        self.remote_cue = False
         self.master_gain = 0.85
         self.limiter_enabled = True
         self.master_meter = LevelMeter()
@@ -353,6 +359,14 @@ class Mixer:
             else:
                 np.multiply(deck_blocks[deck_id], gain, out=tmp)
                 acc += tmp
+        remote_block = None
+        remote = self.remote
+        if remote is not None and remote.active:
+            remote_block = remote.read(num_frames)
+            gain = 0.0 if self.remote_muted else self.remote_volume
+            if gain > 0.0:
+                np.multiply(remote_block, gain, out=tmp)
+                acc += tmp
         master = np.empty((num_frames, 2), dtype=np.float32)
         if self.limiter_enabled:
             np.multiply(acc, self.master_gain / LIMITER_CEILING, out=master)
@@ -368,6 +382,8 @@ class Mixer:
             cue = np.empty((num_frames, 2), dtype=np.float32)
             cued = [deck_blocks[d] for d, ch in channels.items()
                     if live[d] and controller_id in ch.cue_controllers]
+            if remote_block is not None and self.remote_cue:
+                cued.append(remote_block)
             master_part = bus.mix * bus.volume
             if cued:
                 tmp2[:] = cued[0]
@@ -530,6 +546,7 @@ class AudioEngine:
         self._primary_controller_id: str | None = None
         self._lock = threading.Lock()
         self.recorder = Recorder()
+        self.partner_audio = None             # partner/audio.py: PartnerAudio (sends this PC's master to the partner)
         self.monitor_errors: dict[str, str] = {}
         self._stream_channels: dict[str, int] = {}   # controller_id -> channels its main stream opened with
         self._cue_routes: dict[str, tuple[int, int]] = {}   # controller_id -> cue pair on the main stream
@@ -550,6 +567,9 @@ class AudioEngine:
         the callback itself so it is directly unit-testable without a real audio
         device: see tests/test_recorder.py."""
         self.recorder.push(master)
+        partner = self.partner_audio
+        if partner is not None:
+            partner.push(master)
 
     def configure_outputs(self, configs: list[OutputDeviceConfig]):
         """(Re)open output streams. Exactly one config should have is_master_output=True.
@@ -764,6 +784,9 @@ class AudioEngine:
             outdata.fill(0)
             own_cue = cue_outputs.get(cfg.controller_id)
             main = master
+            partner = self.partner_audio
+            if partner is not None and partner.mute_main:
+                main = np.zeros_like(master)                  # sending: this PC's speakers stay quiet
             if own_cue is not None and self._cue_into_main.get(cfg.controller_id):
                 main = mix_cue_into_main(master, own_cue, self.mixer.cue_buses.get(cfg.controller_id))
             if cfg.main_channels[1] < channels:

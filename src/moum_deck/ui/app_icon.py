@@ -3,7 +3,7 @@
 Source artwork: ui/icons/moum_icon.svg (copied from the design folder). The PNG sizes and
 the multi-size Windows icon ui/icons/moum_deck.ico are rendered from it; point the
 packaging tool's exe / installer icon at moum_deck.ico. To update the icon, replace the
-SVG and regenerate the PNGs and the .ico (same file names).
+SVG and regenerate the PNGs and the .ico (same file names) with `python tools/render_app_icon.py`.
 """
 from __future__ import annotations
 

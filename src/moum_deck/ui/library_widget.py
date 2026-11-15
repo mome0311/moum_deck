@@ -22,6 +22,7 @@ from ..library.sorting import SORT_KEYS, move_rows, shift_rows, sort_order
 from . import i18n, theme
 from .artwork_cache import artwork_cache
 from .i18n import tip, tr, trn
+from .library_watch import drag_in_progress
 from .widgets import Pill, Tile, dispose, TwoLineHeading, hbox, label, small_label
 
 # Custom MIME type used to drag library rows onto a DeckWidget (see deck_widget.py's
@@ -245,7 +246,8 @@ class _TrackTable(QTableView):
 
     def startDrag(self, actions):  # noqa: N802
         try:
-            super().startDrag(actions)           # blocks until the drop (or cancel) is done
+            with drag_in_progress():             # no library reload from another process mid-drag
+                super().startDrag(actions)       # blocks until the drop (or cancel) is done
         finally:
             self.model().drag_tracks = []        # the row numbers in the MIME are spent
 

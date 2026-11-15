@@ -17,6 +17,8 @@ from pathlib import Path
 
 from . import pad_colors
 from .library.paths import settings_path
+from .partner.protocol import valid_id as valid_partner_id
+from .video.options import MixVideoOptions
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +145,19 @@ class ControllerConfig:
     monitor_channels: str = "auto"
 
 
+def clean_trusted(raw) -> dict:
+    """Saved partner pairings: only well-formed ids with a 32-byte hex secret survive."""
+    out: dict = {}
+    if isinstance(raw, dict):
+        for pid, entry in raw.items():
+            secret = entry.get("secret") if isinstance(entry, dict) else None
+            if (valid_partner_id(pid) and isinstance(secret, str) and len(secret) == 64
+                    and all(ch in "0123456789abcdefABCDEF" for ch in secret)):
+                name = entry.get("name")
+                out[pid] = {"name": name[:40] if isinstance(name, str) else "", "secret": secret.lower()}
+    return out
+
+
 def default_recording_dir() -> Path:
     """<the user's Music folder>/moum deck recordings (Windows: %USERPROFILE%\\Music,
     macOS: ~/Music)."""
@@ -233,6 +248,8 @@ class AppSettings:
     # Folder "● Rec" saves the master recording to (Settings > Recording). Empty = the
     # default, default_recording_dir(): <Music>/moum deck recordings.
     recording_dir: str = ""
+    # Mix video (video/options.py, Edit > Mix video...): what the video recorded with ● Rec shows.
+    mix_video: MixVideoOptions = field(default_factory=MixVideoOptions)
     # Pad colour scheme (pad_colors.py, Settings > Appearance): mode ("hotcue" | "loop" |
     # "beatjump") -> '#rrggbb' chosen by the user. Missing modes use the defaults. Applied to
     # the on-screen pads and the controller pad LEDs alike.
@@ -248,6 +265,15 @@ class AppSettings:
     # The version an in-app update was installing when moum deck closed for it; the next start
     # compares it with the running version to say "updated" (or that it did not take), then clears it.
     pending_update_version: str = ""
+    # Partner PC (partner/, gear menu > Partner PC...): off until the user turns it on; the name this PC
+    # shows to others (empty = the computer's name); a random id of this installation; and the PCs
+    # already paired: id -> {"name", "secret" (hex)} - the secret lets that PC reconnect without a PIN.
+    partner_enabled: bool = False
+    partner_name: str = ""
+    partner_id: str = ""
+    partner_trusted: dict = field(default_factory=dict)
+    # While this PC sends its audio to the partner, its own speakers stay silent (headphones keep working).
+    partner_silence_speakers: bool = False
 
     def effective_recording_dir(self) -> Path:
         return Path(self.recording_dir) if self.recording_dir else default_recording_dir()
@@ -304,12 +330,18 @@ class AppSettings:
                 any(c.audio_device_name for c in controllers) or data.get("custom_midi_mappings")
                 or data.get("custom_hid_mappings") or data.get("library_folders"))),
             recording_dir=_as_str(data.get("recording_dir")),
+            mix_video=MixVideoOptions.from_dict(data.get("mix_video")),
             pad_colors=pad_colors.sanitize(data.get("pad_colors")),
             hotcue_per_cue_colors=bool(data.get("hotcue_per_cue_colors", False)),
             check_updates=bool(data.get("check_updates", True)),
             last_update_check=_as_float(data.get("last_update_check", 0.0)),
             skipped_update_version=_as_str(data.get("skipped_update_version")),
             pending_update_version=_as_str(data.get("pending_update_version")),
+            partner_enabled=bool(data.get("partner_enabled", False)),
+            partner_name=_as_str(data.get("partner_name"))[:40],
+            partner_id=_as_str(data.get("partner_id")) if valid_partner_id(_as_str(data.get("partner_id"))) else "",
+            partner_trusted=clean_trusted(data.get("partner_trusted")),
+            partner_silence_speakers=bool(data.get("partner_silence_speakers", False)),
         )
 
     def save(self) -> bool:
@@ -362,12 +394,18 @@ class AppSettings:
             "device_enabled": self.device_enabled,
             "onboarding_done": self.onboarding_done,
             "recording_dir": self.recording_dir,
+            "mix_video": self.mix_video.to_dict(),
             "pad_colors": pad_colors.sanitize(self.pad_colors),
             "hotcue_per_cue_colors": bool(self.hotcue_per_cue_colors),
             "check_updates": bool(self.check_updates),
             "last_update_check": float(self.last_update_check),
             "skipped_update_version": self.skipped_update_version,
             "pending_update_version": self.pending_update_version,
+            "partner_enabled": bool(self.partner_enabled),
+            "partner_name": self.partner_name,
+            "partner_id": self.partner_id,
+            "partner_trusted": clean_trusted(self.partner_trusted),
+            "partner_silence_speakers": bool(self.partner_silence_speakers),
         }
         text = json.dumps(data, ensure_ascii=False, indent=2)
         try:

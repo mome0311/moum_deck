@@ -98,10 +98,13 @@ class LibraryManager:
     def _open_local(self):
         # store_root=None marks the local (non-portable) store: rel_path holds a full
         # absolute path directly, since local tracks are not expected to move PCs.
-        store, problem = open_store(local_library_db_path())
+        # WAL (concurrent readers such as moum player) for this store only - USB stores below
+        # keep the rollback journal (removable FAT/exFAT media, taken to other machines)
+        store, problem = open_store(local_library_db_path(), wal=True)
         self.stores["local"] = (store, None)
         if problem:
-            self.problems.append(("local", "", problem))
+            # "local_in_use": damaged, and another app (moum player) holds the file open
+            self.problems.append(("local_in_use" if store.damaged_in_use else "local", "", problem))
         elif store.newer_schema:
             self.problems.append(("newer", "", ""))
 
@@ -122,6 +125,21 @@ class LibraryManager:
     def close_all(self):
         for store, _ in self.stores.values():
             store.close()
+
+    def poll_local_external_change(self) -> bool:
+        """The local library was changed by another process since the last poll (see
+        LibraryStore.poll_external_change). Nothing is reloaded here: the caller picks a
+        quiet moment and calls reload_local_after_external_change(). USB stores are not
+        polled (only moum deck writes them; a pulled drive must not be touched by a timer)."""
+        entry = self.stores.get("local")
+        return entry is not None and entry[0].poll_external_change()
+
+    def reload_local_after_external_change(self):
+        """Drop the local store's in-memory track list (and with it the browse() cache, whose
+        stamp follows tracks_generation), so the next browse() reads the rows as they are now."""
+        entry = self.stores.get("local")
+        if entry is not None:
+            entry[0].invalidate_track_cache()
 
     def search_all(self, query: str = "", sort_by: str = "title", descending: bool = False,
                    playable_only: bool = True) -> list[ResolvedTrack]:

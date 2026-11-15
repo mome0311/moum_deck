@@ -3,15 +3,54 @@ the app icon (DEC-99: replaces the "moum deck / 2 decks" title), two controller 
 switch), MASTER OUT, BUFFER, clock, and the dotted Settings pill."""
 from __future__ import annotations
 
+import math
 import time
 
-from PySide6.QtCore import QRect, Qt, Signal
-from PySide6.QtGui import QPainter
+from PySide6.QtCore import QPointF, QRect, Qt, Signal
+from PySide6.QtGui import QPainter, QPainterPath, QPolygonF
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 from . import theme
 from .i18n import tip, tr
 from .widgets import Dot, Pill, Segment, label, set_label_color, small_label
+
+
+class GearPill(Pill):
+    """A round dotted button with a gear on it: the Settings menu."""
+
+    TEETH = 8
+
+    def __init__(self, height: int = 44, parent=None):
+        super().__init__("", height=height, px=14, variant="dotted", pad=height // 2, parent=parent)
+        self.setFixedWidth(height)
+
+    @classmethod
+    def _gear(cls) -> QPainterPath:
+        """Eight square teeth round a body with a hole, drawn on a grid centred on (0, 0)."""
+        outer, inner, hole = 10.4, 7.6, 3.3
+        body = QPainterPath()
+        pts = []
+        for i in range(cls.TEETH):
+            for k, radius in enumerate((inner, outer, outer, inner)):     # root, tooth flank, tooth top, flank
+                angle = math.radians((i + (k - 1.5) * 0.19) * 360.0 / cls.TEETH)
+                pts.append(QPointF(radius * math.cos(angle), radius * math.sin(angle)))
+        body.addPolygon(QPolygonF(pts))
+        body.closeSubpath()
+        holes = QPainterPath()
+        holes.addEllipse(QPointF(0, 0), hole, hole)
+        return body.subtracted(holes)
+
+    def paintEvent(self, event):  # noqa: N802
+        super().paintEvent(event)                       # the pill itself (dotted border, hover fill)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        k = self.height() / 44.0 * 1.0
+        p.translate(self.width() / 2, self.height() / 2)
+        p.scale(k, k)
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._colors()[1])
+        p.drawPath(self._gear())
+        p.end()
 
 
 class AppMark(QWidget):
@@ -89,7 +128,10 @@ class HeaderWidget(QWidget):
         self.update_button.dot_color = theme.S2
         self.update_button.clicked.connect(self.update_clicked)
         self.update_button.setVisible(False)
-        self.settings_button = Pill(tr("Settings"), height=44, px=15, variant="dotted", pad=22)
+        self.partner_dot = Dot(theme.SOFT, 12)            # Partner PC: grey = looking, green = connected
+        self.partner_dot.setVisible(False)
+        self.settings_button = GearPill(44)               # the Settings menu (the gear replaces the "Settings" pill)
+        tip(self.settings_button, tr("Settings"))
         self.settings_button.clicked.connect(self.settings_clicked)
 
         def stat(caption: str, value) -> QWidget:
@@ -126,6 +168,7 @@ class HeaderWidget(QWidget):
         right.setSpacing(10)
         right.addWidget(self.update_button)
         right.addWidget(self.record_button)
+        right.addWidget(self.partner_dot)
         right.addWidget(self.settings_button)
         lay.addLayout(right)
         self._layout = lay
@@ -158,6 +201,13 @@ class HeaderWidget(QWidget):
         self.update_button.setVisible(bool(version))
         if version:
             tip(self.update_button, tr("moum deck {version} is available", version=version))
+
+    def set_partner(self, state: str, text: str = ""):
+        """state: "off" (hidden), "searching" or "connected"."""
+        self.partner_dot.setVisible(state != "off")
+        self.partner_dot.set_color(theme.LOOP if state == "connected" else theme.SOFT)
+        if state != "off":
+            tip(self.partner_dot, text or tr("Partner PC"))
 
     def set_recording(self, text: str | None):
         if text == getattr(self, "_rec_text", object()):

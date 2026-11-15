@@ -25,14 +25,21 @@ from .. import pad_colors, updater
 from ..audio.decode import DecodeError, UnsupportedFormatError
 from ..audio.deck import HotCue, LoopRegion
 from ..audio.engine import AudioEngine, CrossfaderCurve, OutputDeviceConfig
-from ..config import AppSettings
+from ..config import AppSettings, default_recording_dir
 from ..controllers.manager import ControllerManager
+from .recording_saved import RecordingSavedDialog
 from ..library.analysis_pipeline import AnalysisError, analyze_and_store, needs_analysis
 from ..library import jobs as library_jobs
 from ..library import sources as library_sources
 from ..library.manager import LibraryManager, ResolvedTrack
 from ..library.models import BeatGridRecord, CuePointRecord, LoopRecord, Track
 from ..library.usb import RemovableVolume, UsbWatcher
+from ..partner import protocol as partner_protocol
+from ..partner.audio import PartnerAudio
+from ..partner.service import PartnerService
+from ..partner.state import DeckState as PartnerDeckState, signature as partner_signature
+from ..video import encoder as video_encoder
+from ..video.session import DeckInfo
 from . import i18n, theme
 from .i18n import tr, trn
 from .theme_apply import switch_theme
@@ -43,6 +50,10 @@ from .key_config import DEFAULT_BINDINGS
 from .library_widget import TRACK_MIME_TYPE, LibraryWidget, art_color_for, decode_track_rows
 from .library_splitter import LibrarySplitter
 from .mac_permissions import input_monitoring_path
+from .mix_video import MixVideoDialog, MixVideoRecorder
+from .partner_dialog import PartnerDialog
+from .partner_strip import PartnerStrip
+from .mix_video_render import headline, spin_angle
 from .mixer_widget import MixerWidget
 from .settings_dialog import SettingsPage
 from .update_dialog import UpdateChecker, UpdateDialog
@@ -115,6 +126,12 @@ class _BackgroundEventRelay(QObject):
     job_progress = Signal(str, int, int, str)   # library job: kind, done, total, current name
     job_item_done = Signal(object)              # bulk analysis: (store_key, track_id, rel_path, fields)
     job_finished = Signal(str, object)          # kind, result (or the exception)
+    partner_event = Signal(object)              # partner PC service thread: an event dict
+    # mix video worker thread: (mp4 path or None, error or None, the wav path, show the saved note?)
+    mix_video_done = Signal(object, object, object, object)
+
+# A re-read request that could not be read (file still being written) is tried again after this.
+RESCAN_RETRY_DELAY_MS = 45_000
 
 DECK_IDS = ["1", "2", "3", "4"]
 DECK_PAIRS = {"slot1": ("1", "2"), "slot2": ("3", "4")}
@@ -159,6 +176,17 @@ class MainWindow(QMainWindow):
                 self._sync_settings_sources()
         except Exception:  # noqa: BLE001 - the source list is informational; never block start-up
             logger.exception("could not derive the library sources")
+        # folders another app (moum player) registers in library_sources are scanned once, by us
+        # (D6): sources recorded until now count as known; ids we record ourselves are skipped
+        self._own_source_ids: set[int] = set()
+        self._source_check_due = True            # also look once after start-up (registered while we were closed)
+        # files whose tags another app rewrote (rescan_requests, R2): also once after start-up
+        self._rescan_check_due = True
+        try:
+            if not self.library.stores["local"][0].in_memory:
+                library_sources.init_source_cursor(self.library.stores["local"][0])
+        except Exception:  # noqa: BLE001 - never block start-up
+            logger.exception("could not initialise the library source cursor")
 
         self._relay = _BackgroundEventRelay()
         self._relay.controller_status_changed.connect(self._on_controller_status_change)
@@ -173,6 +201,8 @@ class MainWindow(QMainWindow):
         self._relay.job_progress.connect(self._on_job_progress)
         self._relay.job_item_done.connect(self._on_job_item_done)
         self._relay.job_finished.connect(self._on_job_finished)
+        self._relay.mix_video_done.connect(self._on_mix_video_done)
+        self._relay.partner_event.connect(self._on_partner_event)
         # one background library job at a time (scan / import / bulk analysis)
         self._job_kind: str | None = None
         self._job_cancel = threading.Event()
@@ -196,6 +226,20 @@ class MainWindow(QMainWindow):
 
         self._grid_edit_mode: dict[str, bool] = {d: False for d in DECK_IDS}
         self._loaded_tracks: dict[str, tuple] = {}    # deck_id -> (track id, rel_path)
+        self._loaded_info: dict[str, DeckInfo] = {}   # deck_id -> what the mix video shows for the loaded track
+        self._mix_video: MixVideoRecorder | None = None
+        self._partner: PartnerService | None = None
+        self._partner_audio = PartnerAudio(self.audio_engine.samplerate)
+        self._partner_audio.silence_speakers = self.settings.partner_silence_speakers
+        self.audio_engine.partner_audio = self._partner_audio     # the engine hands it our master to send
+        self.audio_engine.mixer.remote = self._partner_audio      # and the mixer takes the partner's from it
+        self._partner_stats_at = 0.0
+        self._partner_dialog: PartnerDialog | None = None
+        self._partner_name_now = ""
+        self._partner_sig = None
+        self._partner_sent = 0.0
+        self._finishing_videos: list[MixVideoRecorder] = []
+        self._saved_dialogs: list = []          # the "recording saved" notes that are open
         self._beat_cache: dict[str, tuple] = {}
         self._shown_auto_db: dict[str, float] = {}
         self._jog_scratching: set[str] = set()   # decks whose on-screen jog started a scratch
@@ -247,6 +291,15 @@ class MainWindow(QMainWindow):
         self._clock_timer.timeout.connect(self._refresh_clock)
         self._clock_timer.start(CLOCK_REFRESH_MS)
         self._refresh_clock()
+        if self.settings.partner_enabled:
+            QTimer.singleShot(0, self._partner_start)
+
+        # another process (moum player) committing to the local library: reload when idle
+        from .library_watch import ExternalChangeWatcher
+        self._external_watch = ExternalChangeWatcher(self.library.poll_local_external_change,
+                                                     self._library_idle, self._on_external_library_change,
+                                                     parent=self, after_tick=self._idle_source_check)
+        self._external_watch.start()
 
         # update check (updater.py): runs on a worker thread, started by finish_startup()
         self._update_checker = UpdateChecker(self)
@@ -278,11 +331,16 @@ class MainWindow(QMainWindow):
         self.header = HeaderWidget()
         self.header.deck_count_changed.connect(self._set_deck_count)
         self.header.layout_changed.connect(self._set_ui_layout)
-        self.header.settings_clicked.connect(self._open_settings_dialog)
+        self.header.settings_clicked.connect(self._show_settings_menu)
         self.header.record_clicked.connect(self._toggle_recording)
         self.header.update_clicked.connect(self._show_update_dialog)
         self.clock_label = self.header.clock_label
         page_layout.addWidget(self.header)
+        self.partner_strip = PartnerStrip()
+        self.partner_strip.remote_volume_changed.connect(lambda v: setattr(self.audio_engine.mixer, "remote_volume", v))
+        self.partner_strip.remote_muted_changed.connect(lambda m: setattr(self.audio_engine.mixer, "remote_muted", m))
+        self.partner_strip.remote_cue_changed.connect(lambda c: setattr(self.audio_engine.mixer, "remote_cue", c))
+        page_layout.addWidget(self.partner_strip)       # the partner's decks, only while connected
         self._content_host = QVBoxLayout()
         self._content_host.setContentsMargins(0, 0, 0, 0)
         page_layout.addLayout(self._content_host, 1)
@@ -713,6 +771,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(tr("Export play history image..."), self._export_history_image)
         file_menu.addSeparator()
         file_menu.addAction(tr("Start / stop recording"), self._toggle_recording)
+        file_menu.addAction(tr("Rec settings..."), self._open_mix_video_dialog)
         file_menu.addSeparator()
         self.exit_action = file_menu.addAction(tr("Exit"), self.close)
 
@@ -1189,10 +1248,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_recording(self):
         if self.audio_engine.recorder.is_recording:
-            path = self.audio_engine.stop_recording()
-            self.header.set_recording(None)
-            if path:
-                self.statusBar().showMessage(tr("Recording saved: {path}", path=path), 5000)
+            self._stop_recording()
             return
 
         # straight into the folder chosen in Settings > Recording, named by date and time -
@@ -1218,7 +1274,328 @@ class MainWindow(QMainWindow):
                 self._warn(tr("Recording"), tr("Could not write {path}:\n{exc}", path=path, exc=exc2))
                 return
         self.header.set_recording("0:00")
-        self.statusBar().showMessage(tr("Recording to {path}", path=path), 5000)
+        self._start_mix_video(Path(path))
+        if self._mix_video is not None:
+            self.statusBar().showMessage(tr("Recording audio and video to {path}", path=path), 5000)
+        elif not self.settings.mix_video.enabled:
+            self.statusBar().showMessage(
+                tr("Recording audio only (video is off in Rec settings): {path}", path=path), 8000)
+        else:                                  # the video could not start: the warning has said why
+            self.statusBar().showMessage(tr("Recording to {path}", path=path), 5000)
+
+    # ---- partner PC: a second moum deck on the same network (gear menu > Partner PC...) ------
+    def _partner_display_name(self) -> str:
+        import platform
+
+        return partner_protocol.clean_name(self.settings.partner_name or platform.node())
+
+    def _partner_start(self):
+        if self._partner is not None:
+            return
+        if not partner_protocol.valid_id(self.settings.partner_id):
+            self.settings.partner_id = partner_protocol.new_id()
+            self.settings.save()
+        service = PartnerService(self.settings.partner_id, self._partner_display_name(),
+                                 self.settings.partner_trusted, self._relay.partner_event.emit,
+                                 audio=self._partner_audio)
+        try:
+            service.start()
+        except OSError as exc:
+            self.statusBar().showMessage(tr("Partner PC could not start: {exc}", exc=exc), 8000)
+            return
+        self._partner = service
+        self.header.set_partner("searching", tr("Partner PC: looking for another moum deck"))
+
+    def _partner_stop(self):
+        service, self._partner = self._partner, None
+        if service is not None:
+            service.stop()
+        self._partner_audio.stop_all()
+        self._partner_audio.mode = "off"
+        self.partner_strip.set_receiving(False)
+        self._partner_name_now = ""
+        self.partner_strip.set_link(None)
+        self.header.set_partner("off")
+
+    def _open_partner_dialog(self):
+        if self._partner_dialog is None:
+            dlg = PartnerDialog(self.settings.partner_enabled, self._partner_display_name(), self)
+            dlg.enabled_changed.connect(self._on_partner_enabled)
+            dlg.name_changed.connect(self._on_partner_name)
+            dlg.connect_requested.connect(self._partner_connect)
+            dlg.disconnect_requested.connect(lambda: self._partner and self._partner.disconnect())
+            dlg.forget_requested.connect(lambda pid: self._partner and self._partner.forget(pid))
+            dlg.audio_mode_requested.connect(lambda mode: self._partner and self._partner.set_audio_mode(mode))
+            dlg.silence_changed.connect(self._on_partner_silence)
+            dlg.silence_check.setChecked(self.settings.partner_silence_speakers)
+            self._partner_dialog = dlg
+        dlg = self._partner_dialog
+        service = self._partner
+        dlg.set_trusted(self.settings.partner_trusted)
+        dlg.set_peers(service.peers() if service else [])
+        dlg.set_connected(self._partner_name_now or None)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _on_partner_enabled(self, on: bool):
+        self.settings.partner_enabled = on
+        self.settings.save()
+        if on:
+            self._partner_start()
+        else:
+            self._partner_stop()
+
+    def _on_partner_name(self, text: str):
+        self.settings.partner_name = partner_protocol.clean_name(text, "")
+        self.settings.save()
+        if self._partner is not None and not self._partner.connected:       # the new name goes out with a fresh start
+            self._partner_stop()
+            self._partner_start()
+
+    def _on_partner_silence(self, on: bool):
+        self.settings.partner_silence_speakers = on
+        self.settings.save()
+        self._partner_audio.silence_speakers = on
+
+    def _partner_audio_text(self) -> str:
+        snap = self._partner_audio.snapshot()
+        if snap["mode"] == "receive":
+            if not snap.get("active"):
+                return tr("Waiting for the partner to send...")
+            return tr("Receiving - buffer {fill:.0f} ms, lost {lost}, late {late}, underruns {under}, "
+                      "clock {ppm:+.0f} ppm", fill=snap["fill_ms"], lost=snap["lost"], late=snap["late"],
+                      under=snap["underruns"], ppm=snap["drift_ppm"])
+        if snap["mode"] == "send":
+            if not snap["sending"]:
+                return tr("Waiting for the partner to receive...")
+            return tr("Sending - {sent} packets", sent=snap["sent"])
+        return ""
+
+    def _partner_connect(self, ip: str, port: int):
+        if self._partner is not None and not self._partner.connect(ip, port) and self._partner_dialog is not None:
+            self._partner_dialog.set_status(tr("Busy with another connection - try again in a moment."))
+
+    def _partner_local_decks(self) -> list:
+        decks = []
+        for deck_id in (DECK_IDS if self.settings.deck_count == 4 else ["1", "2"]):
+            snap = self.audio_engine.mixer.snapshot(deck_id)
+            info = self._loaded_info.get(deck_id)
+            channel = self.audio_engine.mixer.channels[deck_id]
+            loaded = bool(snap.loaded and info is not None and deck_id in self._loaded_tracks)
+            decks.append(PartnerDeckState(
+                deck_id, theme.DECK_LETTERS[deck_id], loaded, bool(snap.playing) and loaded,
+                info.title if loaded else "", info.artist if loaded else "", float(snap.effective_bpm or 0.0),
+                info.key if loaded else "", float(snap.remaining_sec or 0.0), bool(channel.cue_controllers),
+                float(channel.volume)))
+        return decks
+
+    def _publish_partner_state(self):
+        """Tell the partner what our decks are doing: at once on a change, otherwise twice a second."""
+        service = self._partner
+        if service is None or not service.connected:
+            return
+        if self._partner_dialog is not None and self._partner_dialog.isVisible() \
+                and time.monotonic() - self._partner_stats_at >= 1.0:
+            self._partner_stats_at = time.monotonic()
+            self._partner_dialog.set_audio_stats(self._partner_audio_text())
+        decks = self._partner_local_decks()
+        self.partner_strip.set_mine(decks)
+        sig = partner_signature(decks)
+        now = time.monotonic()
+        if sig != self._partner_sig or now - self._partner_sent >= 0.5:
+            self._partner_sig, self._partner_sent = sig, now
+            service.send_state(decks)
+
+    def _on_partner_event(self, ev: dict):
+        kind = ev.get("type")
+        dlg = self._partner_dialog
+        if kind == "peers":
+            if dlg is not None:
+                dlg.set_peers(ev["peers"])
+        elif kind == "show_pin":
+            self._open_partner_dialog()                      # the PIN has to be seen: bring the dialog up
+            self._partner_dialog.show_pin(ev["pin"], ev["peer_name"])
+        elif kind == "need_pin":
+            from PySide6.QtWidgets import QInputDialog
+
+            text, ok = QInputDialog.getText(
+                self, tr("Partner PC"),
+                (tr("Wrong PIN - try again.") + "\n" if ev.get("retry") else "")
+                + tr("Type the PIN shown on {name}:", name=ev["peer_name"]))
+            if ok and text.strip():
+                self._partner.submit_pin(text)
+            else:
+                self._partner.cancel_pin()
+        elif kind == "pin_closed":
+            if dlg is not None:
+                dlg.hide_pin()
+        elif kind in ("paired", "trusted"):
+            self.settings.partner_trusted = dict(ev["trusted"])
+            self.settings.save()
+            if dlg is not None:
+                dlg.set_trusted(self.settings.partner_trusted)
+        elif kind == "connected":
+            self._partner_name_now = ev["peer_name"]
+            self._partner_sig = None
+            self.partner_strip.set_link(ev["peer_name"])
+            self.header.set_partner("connected", tr("Partner PC: connected to {name}", name=ev["peer_name"]))
+            if dlg is not None:
+                dlg.set_connected(ev["peer_name"])
+            self.statusBar().showMessage(tr("Connected to partner PC {name}", name=ev["peer_name"]), 5000)
+        elif kind == "disconnected":
+            self._partner_name_now = ""
+            self.partner_strip.set_link(None)
+            self.partner_strip.set_receiving(False)
+            self.header.set_partner("searching" if self._partner else "off",
+                                    tr("Partner PC: looking for another moum deck"))
+            if dlg is not None:
+                dlg.set_connected(None)
+            self.statusBar().showMessage(tr("Partner PC disconnected: {reason}", reason=ev.get("reason", "")), 6000)
+        elif kind == "audio_mode":
+            self.partner_strip.set_receiving(ev["mode"] == "receive")
+            if dlg is not None:
+                dlg.set_audio_mode(ev["mode"])
+        elif kind == "state":
+            self.partner_strip.set_decks(ev["decks"])
+        elif kind == "rtt":
+            self.partner_strip.set_link(self._partner_name_now, ev["rtt_ms"])
+        elif kind == "error":
+            self.statusBar().showMessage(tr("Partner PC: {msg}", msg=ev["message"]), 8000)
+            if dlg is not None:
+                dlg.set_status(tr("Partner PC: {msg}", msg=ev["message"]))
+
+    # ---- mix video: a video of the mix, recorded together with the audio ------------------
+    def _playlist_names(self) -> list[tuple[int, str]]:
+        store, _ = self.library.stores["local"]
+        return [(p.id, p.name) for p in store.list_playlists()]
+
+    # (menu text, page of the Settings screen it opens)
+    SETTINGS_SECTIONS = (("Audio & controllers", 0), ("Library", 1), ("Analysis", 2), ("Appearance", 3))
+
+    def _build_settings_menu(self):
+        """The gear in the header: the pages of Settings, the Rec settings, and the setup dialogs."""
+        from PySide6.QtWidgets import QMenu
+
+        menu = QMenu(self)
+        for text, page in self.SETTINGS_SECTIONS:
+            menu.addAction(tr(text), lambda n=page: self._open_settings_section(n))
+        menu.addSeparator()
+        menu.addAction(tr("Rec settings"), self._open_mix_video_dialog)
+        menu.addSeparator()
+        menu.addAction(tr("Partner PC..."), self._open_partner_dialog)
+        menu.addAction(tr("Controller Setup..."), self._open_controller_setup_dialog)
+        menu.addAction(tr("Key Config..."), self._open_key_config_dialog)
+        return menu
+
+    def _show_settings_menu(self):
+        from PySide6.QtCore import QPoint
+
+        self._settings_menu = self._build_settings_menu()
+        button = self.header.settings_button
+        menu_width = self._settings_menu.sizeHint().width()
+        # drop down from the gear, right-aligned with it (it sits at the right edge of the window)
+        self._settings_menu.popup(button.mapToGlobal(QPoint(button.width() - menu_width, button.height() + 4)))
+
+    def _open_settings_section(self, page: int):
+        self._open_settings_dialog()
+        self.settings_page.show_section(page)
+
+    def _open_mix_video_dialog(self, section=None):
+        dlg = MixVideoDialog(self.settings.mix_video, self._playlist_names(), self,
+                             recording_dir=self.settings.recording_dir,
+                             default_recording_dir=str(default_recording_dir()))
+        if isinstance(section, str):                     # (a menu action may hand over its "checked" flag instead)
+            dlg.jump_to(section)
+        if dlg.exec():
+            self.settings.mix_video = dlg.options()
+            self.settings.recording_dir = dlg.recording_dir      # takes effect from the next recording
+            self.settings.save()
+
+    def _start_mix_video(self, wav_path: Path):
+        options = self.settings.mix_video
+        self._mix_video = None
+        if not options.enabled:
+            logger.info("mix video is off in Rec settings: recording audio only (%s)", wav_path)
+            return
+        if not video_encoder.ffmpeg_path():
+            logger.warning("mix video: ffmpeg was not found, recording audio only (%s)", wav_path)
+            self._warn(tr("Mix video"), tr("ffmpeg was not found, so only the audio is being recorded. Install "
+                                           "ffmpeg from Rec settings... to record the video."))
+            return
+        try:
+            name = next((n for pid, n in self._playlist_names() if pid == options.playlist_id), "")
+            recorder = MixVideoRecorder(options, headline(options, name), audio=self.audio_engine.recorder)
+            recorder.start(wav_path.with_suffix(".mp4"))
+        except Exception as exc:  # noqa: BLE001 - whatever goes wrong, the audio recording goes on
+            logger.exception("mix video could not start (%s)", wav_path)
+            self._mix_video = None
+            self._warn(tr("Mix video"), tr("Could not start the video (only the audio is being recorded):\n{exc}",
+                                           exc=exc))
+            return
+        logger.info("mix video started: %s", recorder.video_path)
+        self._mix_video = recorder
+
+    def _mix_video_decks(self) -> list[DeckInfo]:
+        decks = []
+        for deck_id in (DECK_IDS if self.settings.deck_count == 4 else ["1", "2"]):
+            info = self._loaded_info.get(deck_id)
+            snap = self.audio_engine.mixer.snapshot(deck_id)
+            if info is None or deck_id not in self._loaded_tracks or not snap.loaded:
+                continue
+            channel = self.audio_engine.mixer.channels[deck_id]
+            decks.append(DeckInfo(deck_id, info.letter, True, bool(snap.playing), info.title, info.artist,
+                                  snap.effective_bpm or 0.0, info.key, info.track_ref, info.art_path,
+                                  bool(channel.cue_controllers), channel.volume,
+                                  spin_angle(snap.position_sec, 1.0 + snap.tempo_percent * snap.pitch_range)))
+        return decks
+
+    def _show_recording_saved(self, wav_path, mp4_path=None, error=None):
+        """The (non-modal) note with where the recording went; kept so it is not garbage collected."""
+        dlg = RecordingSavedDialog(wav_path, mp4_path, error, self)
+        # a note that is still open stays readable: the next one comes a little lower and to the right
+        dlg.adjustSize()
+        centre = self.frameGeometry().center()
+        step = 24 * len(self._saved_dialogs)
+        dlg.move(centre.x() - dlg.width() // 2 + step, centre.y() - dlg.height() // 2 + step)
+        self._saved_dialogs.append(dlg)
+        dlg.closed.connect(lambda d: self._saved_dialogs.remove(d) if d in self._saved_dialogs else None)
+        dlg.show()
+        return dlg
+
+    def _stop_recording(self, announce: bool = True):
+        """announce=False (closing the app): no note is shown."""
+        recorder = self.audio_engine.recorder
+        elapsed = recorder.elapsed_sec
+        path = self.audio_engine.stop_recording()
+        self.header.set_recording(None)
+        video, self._mix_video = self._mix_video, None
+        if path:
+            if video is None:
+                self.statusBar().showMessage(tr("Recording saved (audio only): {path}", path=path), 8000)
+                if announce:
+                    self._show_recording_saved(path)
+            else:
+                self.statusBar().showMessage(tr("Recording saved: {path}", path=path) + "  "
+                                             + tr("Finishing the video..."), 8000)
+                self._finishing_videos.append(video)
+                wav = Path(path)
+                emit = self._relay.mix_video_done.emit
+                video.finish(wav, elapsed, lambda p, e: emit(p, e, wav, announce))
+
+    def _on_mix_video_done(self, path, error, wav_path=None, announce=True):
+        self._finishing_videos = [v for v in self._finishing_videos if v.worker is not None and v.worker.is_alive()]
+        if error:
+            logger.warning("mix video failed: %s", error)
+            if wav_path is not None and announce:
+                self._show_recording_saved(wav_path, None, error)     # the warning and the audio's place in one note
+            else:
+                self._warn(tr("Mix video"), tr("The video could not be made (the audio recording is fine):\n{exc}",
+                                               exc=error))
+        else:
+            self.statusBar().showMessage(tr("Video saved: {path}", path=path), 8000)
+            if wav_path is not None and announce:
+                self._show_recording_saved(wav_path, path)
 
     def _refresh_recording_status(self):
         recorder = self.audio_engine.recorder
@@ -1226,6 +1603,13 @@ class MainWindow(QMainWindow):
             return
         minutes, seconds = divmod(int(recorder.elapsed_sec), 60)
         self.header.set_recording(f"{minutes}:{seconds:02d}")
+        if self._mix_video is not None:
+            try:
+                self._mix_video.tick(recorder.elapsed_sec, self._mix_video_decks())
+            except Exception:  # noqa: BLE001 - a picture problem must never reach the audio or the UI tick
+                logger.exception("mix video tick failed")
+            if self._mix_video.error:
+                self.statusBar().showMessage(tr("Mix video stopped: {msg}", msg=self._mix_video.error), 5000)
         problems = []
         if recorder.dropped_blocks:
             problems.append(tr("dropped {n} blocks", n=recorder.dropped_blocks))
@@ -1552,6 +1936,11 @@ class MainWindow(QMainWindow):
         for kind, mount, detail in self.library.take_problems():
             if kind == "local":
                 self._warn(tr("Library"), tr("The library database could not be used: {detail}", detail=detail))
+            elif kind == "local_in_use":
+                self._warn(tr("Library"), tr(
+                    "The library database is damaged and could not be set aside, possibly because another app "
+                    "such as moum player has it open. Quit that app and restart moum deck. Until then a temporary "
+                    "library is used and changes are not saved.\n\n{detail}", detail=detail))
             elif kind == "newer" and mount:
                 self._warn(tr("USB drive"), tr("{mount} was written by a newer moum deck. It can be read, but "
                                                "update this app to be safe.", mount=mount))
@@ -1688,7 +2077,7 @@ class MainWindow(QMainWindow):
         self._job_cancel.clear()
         self.library_widget.show_progress(text, 0, 0)
         self._push_job_state(text, 0, 0)
-        if kind in ("scan", "import", "retag"):
+        if kind in ("scan", "import", "retag", "rescan"):
             self._job_refresh_timer.start()
         return True
 
@@ -1725,7 +2114,7 @@ class MainWindow(QMainWindow):
         if kind != self._job_kind or self._job_cancel.is_set():
             return
         verb = {"scan": tr("Scanning"), "import": tr("Importing"), "analyze": tr("Analyzing"),
-                "retag": tr("Reading tags")}.get(kind, kind)
+                "retag": tr("Reading tags"), "rescan": tr("Reading tags")}.get(kind, kind)
         text = f"{verb}  {done} / {total}" + (f"  ·  {name}" if name else "")
         self.library_widget.show_progress(text, done, total)
         self._push_job_state(text, done, total)
@@ -1739,6 +2128,7 @@ class MainWindow(QMainWindow):
         self._job_refresh_timer.stop()
         self._job_kind = None
         self._job_source_id = None
+        self._source_check_due = True      # a folder registered by another app meanwhile: scanned when idle
         self.library_widget.hide_progress()
         self._refresh_library_view_keep_scroll()
         self._job_state = None
@@ -1756,10 +2146,12 @@ class MainWindow(QMainWindow):
             n = len(result.added_or_updated)
             self.statusBar().showMessage(
                 tr("Scan cancelled: {n} added/updated", n=n) if cancelled else tr("Scan finished: {n} added/updated", n=n), 6000)
-        elif kind == "retag":
+        elif kind in ("retag", "rescan"):
             n = result.updated
             self.statusBar().showMessage(
                 tr("Tag update cancelled: {n} tracks", n=n) if cancelled else tr("Tag update finished: {n} tracks", n=n), 6000)
+            if kind == "rescan" and result.failed:
+                self._schedule_rescan_retry()
         elif kind == "import":
             n = result.imported
             self.statusBar().showMessage(
@@ -1775,19 +2167,135 @@ class MainWindow(QMainWindow):
                 self._warn(tr("Analysis"),
                                     tr("{k} track(s) could not be analysed:\n{names}", k=len(result.failed), names=names))
 
+    # ---- changes made by another process (ui/library_watch.py) ------------------------
+    def _library_idle(self) -> bool:
+        """A reload of the library views would not cut into anything the user (or a
+        background task of ours) is doing right now."""
+        from PySide6.QtWidgets import QApplication
+        from .library_watch import is_dragging
+
+        if self._job_kind is not None or self._loading or self._reanalysing:
+            return False                     # scan / import / analysis / track load running
+        if is_dragging() or self.library_widget.model.drag_tracks:
+            return False
+        if QApplication.mouseButtons() != Qt.NoButton:
+            return False                     # a press / drag / rubber-band in progress
+        if QApplication.activePopupWidget() is not None or QApplication.activeModalWidget() is not None:
+            return False                     # context menu, rename / confirm dialog
+        if self.library_widget.genre_field.hasFocus():
+            return False                     # typing a genre: its editingFinished needs the old track
+        return True
+
+    def _on_external_library_change(self):
+        """Another process committed to the local library: drop the cached track list and
+        refill the list, playlists and sidebar the same way a finished scan does."""
+        self.library.reload_local_after_external_change()
+        store = self.library.stores["local"][0]
+        if self._selected_playlist_id is not None and store.get_playlist(self._selected_playlist_id) is None:
+            self._selected_playlist_id = None      # the shown playlist was deleted elsewhere
+        self._refresh_library_view_keep_scroll()
+        if self.settings_page is not None:
+            self.settings_page.refresh_library()   # sources / counts
+        logger.info("local library changed by another process; views reloaded")
+        self._rescan_check_due = True
+        self._start_requested_rescans()
+        self._source_check_due = True
+        self._check_external_sources()
+
+    def _idle_source_check(self):
+        """ExternalChangeWatcher's after_tick: a source check that had to wait (a job was
+        running, or the window was busy) runs once the window is idle."""
+        if self._rescan_check_due and self._library_idle():
+            self._start_requested_rescans()
+        if self._source_check_due and self._library_idle():
+            self._check_external_sources()
+
+    def _start_requested_rescans(self):
+        """Re-read the files another app (moum player) listed in rescan_requests after it
+        rewrote their tags - only those, as a short background job (tag columns only)."""
+        from ..library.scanner import apply_rescan_requests
+
+        if not self._rescan_check_due or self._job_kind is not None:
+            return                               # still due: tried again when the job is over
+        self._rescan_check_due = False
+        store = self.library.stores["local"][0]
+        if store.in_memory or store.closed:
+            return
+        try:
+            if not store.pending_rescan_requests():
+                return
+        except Exception:  # noqa: BLE001 - a background check must never take the window down
+            logger.exception("could not read the re-read requests")
+            return
+        if not self._begin_job("rescan", tr("Reading tags  starting...")):
+            self._rescan_check_due = True
+            return
+
+        def work(progress, should_cancel):
+            return apply_rescan_requests(store, None, progress=progress, should_cancel=should_cancel,
+                                         yield_sec=0.002)
+        self._run_job("rescan", work)
+
+    def _schedule_rescan_retry(self):
+        """Requests whose file could not be read stay in the table: look again after a delay
+        (never at once - a file that stays locked would keep the job looping)."""
+        if getattr(self, "_rescan_retry_pending", False):
+            return
+        self._rescan_retry_pending = True
+        QTimer.singleShot(RESCAN_RETRY_DELAY_MS, self, self._on_rescan_retry)
+
+    def _on_rescan_retry(self):
+        self._rescan_retry_pending = False
+        self._rescan_check_due = True
+        if self._library_idle():
+            self._start_requested_rescans()      # else: the next idle tick picks it up
+
+    def _check_external_sources(self):
+        """Scan the next folder another app (moum player) added to library_sources - only that
+        folder, through the ordinary scan job; the following one after this scan has finished."""
+        if not self._source_check_due or self._job_kind is not None:
+            return
+        store = self.library.stores["local"][0]
+        self._source_check_due = False
+        if store.in_memory or store.closed:
+            return
+        try:
+            check = library_sources.next_external_folder(store, self._own_source_ids)
+        except Exception:  # noqa: BLE001 - a background check must never take the window down
+            logger.exception("could not check the library sources for new folders")
+            return
+        for row in check.duplicates:
+            logger.info("dropped source %s (%s): the same folder is already a source", row["id"], row["path"])
+        if check.duplicates or check.skipped:
+            self._sync_settings_sources()
+            if self.settings_page is not None:
+                self.settings_page.refresh_library()
+        row = check.scan
+        if row is None:
+            return
+        logger.info("scanning folder %s registered by another app (source %s)", row["path"], row["id"])
+        self._source_check_due = True            # look for the next one after this scan
+        if self._on_scan_folder(library_sources.canonical_folder(row["path"]), source_id=row["id"]):
+            self.statusBar().showMessage(tr("Scanning a folder another app added: {path}", path=row["path"]), 6000)
+
     def _refresh_library_view_keep_scroll(self):
         bar = self.library_widget.table.verticalScrollBar()
         pos = bar.value()
         self._refresh_library_view()
         bar.setValue(pos)
 
-    def _on_scan_folder(self, folder: str):
+    def _on_scan_folder(self, folder: str, source_id: int | None = None) -> bool:
+        """Scan `folder` as a background job (False: another job is running). `source_id`: the
+        source row it belongs to when that already exists (a folder another app registered);
+        otherwise the folder is recorded as a source here."""
         from ..library.scanner import scan_folder
 
         store, _root = self.library.stores["local"]
         if not self._begin_job("scan", tr("Scanning  counting files...")):
-            return
-        source_id = library_sources.record_folder(store, folder)     # remembered: Settings > Library
+            return False
+        if source_id is None:
+            source_id = library_sources.record_folder(store, folder)     # remembered: Settings > Library
+            self._own_source_ids.add(source_id)
         self._job_source_id = source_id
         self._sync_settings_sources()
         self._push_job_state(tr("Scanning  counting files..."), 0, 0)
@@ -1799,6 +2307,7 @@ class MainWindow(QMainWindow):
                 library_sources.finish_source(store, source_id)
             return result
         self._run_job("scan", work)
+        return True
 
     def _on_itunes_import(self, xml_path: str):
         from ..library.itunes_import import parse_itunes_library
@@ -1807,6 +2316,7 @@ class MainWindow(QMainWindow):
         if not self._begin_job("import", tr("Importing  reading library file...")):
             return
         source_id = library_sources.record_itunes(store, xml_path)
+        self._own_source_ids.add(source_id)
         self._job_source_id = source_id
         self.settings.itunes_xml_path = str(xml_path)
         self._sync_settings_sources()
@@ -1862,7 +2372,8 @@ class MainWindow(QMainWindow):
                                             path=src.path), 5000)
             return
         if src.kind == library_sources.KIND_FOLDER:
-            self._on_scan_folder(src.path)
+            # the row may hold moum player's lower-cased spelling; track paths need the real one
+            self._on_scan_folder(library_sources.canonical_folder(src.path), source_id=src.id)
         else:
             self._on_itunes_import(src.path)
 
@@ -2357,6 +2868,10 @@ class MainWindow(QMainWindow):
         if loop is not None and beat_grid is not None and beat_grid.beat_period_sec:
             dw.set_loop_info(round((loop.end_sec - loop.start_sec) / beat_grid.beat_period_sec, 2), False)
         self._loaded_tracks[deck_id] = (track.id, track.rel_path)
+        self._loaded_info[deck_id] = DeckInfo(
+            deck_id, theme.DECK_LETTERS[deck_id], True, False,
+            track.title or Path(track.rel_path).stem, track.artist, 0.0, track.musical_key,
+            (resolved.store_key, track.id), str(resolved.abs_path))
 
         wave_views = [dw.overview_waveform, dw.zoom_waveform, self.zoom_waveforms[deck_id]]
         if waveform:
@@ -2530,6 +3045,7 @@ class MainWindow(QMainWindow):
     def _refresh_deck_ui(self):
         """~10 Hz: text, toggles, pads, controller lines, library markers."""
         self._persist_controller_edits()
+        self._publish_partner_state()
         if self.stack.currentWidget() is not self.main_page:
             self._refresh_recording_status()
             return
@@ -2730,6 +3246,7 @@ class MainWindow(QMainWindow):
         return True
 
     def closeEvent(self, event):  # noqa: N802 - Qt override
+        self._external_watch.stop()
         self._job_cancel.set()
         try:
             self._persist_controller_edits(force=True)     # a grid edit still settling is not lost
@@ -2737,6 +3254,12 @@ class MainWindow(QMainWindow):
             logger.exception("could not save edits on close")
         self.controller_manager.stop()
         self.usb_watcher.stop()
+        self._partner_stop()
+        if self.audio_engine.recorder.is_recording:
+            self._stop_recording(announce=False)          # the video of a running recording is finished, not abandoned
+        for video in self._finishing_videos:
+            if video.worker is not None:
+                video.worker.join(timeout=180)
         self.audio_engine.close()
         self.library.close_all()
         super().closeEvent(event)

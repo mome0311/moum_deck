@@ -149,6 +149,20 @@ def test_itunes_import_progress_and_cancel(tmp_path):
     store.close()
 
 
+def test_itunes_reimport_keeps_album_artist_label_catalog_no(tmp_path):
+    from pathlib import Path
+    from moum_deck.library.itunes_import import ITunesTrack
+    store = LibraryStore(tmp_path / "lib.db")
+    p = Path("x.mp3")
+    tid = store.upsert_track(Track(id=None, rel_path=str(p), title="old", added_at="",
+                                   album_artist="AA", label="Lbl", catalog_no="CAT-1"))
+    import_itunes_tracks(store, [ITunesTrack(p, "new", "", "", "", None, 1.0, None, 0)])
+    t = store.get_track(tid)
+    assert t.title == "new"
+    assert (t.album_artist, t.label, t.catalog_no) == ("AA", "Lbl", "CAT-1")
+    store.close()
+
+
 def _wait(qapp, cond, timeout=20.0):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
