@@ -1,6 +1,8 @@
 """Re-render the app icon: moum_icon_<size>.png (every app_icon.SIZES) and moum_deck.ico.
 
-Source: src/moum_deck/ui/icons/moum_icon.svg. Run from anywhere:
+Source: src/moum_deck/ui/icons/moum_icon.svg (read only). The artwork is drawn to fill its own
+extent (the opaque bounding box, widened to a square); the margin left around it is ICON_MARGIN.
+Run from anywhere:
 
     python tools/render_app_icon.py
 
@@ -18,7 +20,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt  # noqa: E402
+import numpy as np  # noqa: E402
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF  # noqa: E402
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter  # noqa: E402
 from PySide6.QtSvg import QSvgRenderer  # noqa: E402
 
@@ -26,8 +29,41 @@ from moum_deck.ui import app_icon  # noqa: E402
 
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 
+ICON_MARGIN = 0.0        # blank border per side, as a fraction of the square's side (0 = edge to edge)
+PROBE_SIZE = 2048        # resolution used to measure the artwork's extent
+ALPHA_THRESHOLD = 8      # alpha (0-255) above which a pixel counts as artwork
+
+
+def artwork_square(renderer: QSvgRenderer) -> QRectF:
+    """Square (in SVG units) that tightly holds the artwork, plus ICON_MARGIN on each side."""
+    full = QRectF(renderer.viewBoxF())
+    probe = QImage(PROBE_SIZE, PROBE_SIZE, QImage.Format.Format_RGBA8888_Premultiplied)
+    probe.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(probe)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    renderer.render(painter, QRectF(0, 0, PROBE_SIZE, PROBE_SIZE))
+    painter.end()
+    stride = probe.bytesPerLine()
+    raw = np.frombuffer(probe.constBits(), dtype=np.uint8, count=stride * PROBE_SIZE)
+    alpha = raw.reshape(PROBE_SIZE, stride)[:, : PROBE_SIZE * 4].reshape(PROBE_SIZE, PROBE_SIZE, 4)[:, :, 3]
+    ys, xs = np.nonzero(alpha > ALPHA_THRESHOLD)
+    if xs.size == 0:
+        return full
+    # inclusive pixel box -> half-open edges, widened by 1px so antialiased edges are never cut
+    left = max(float(xs.min()) - 1.0, 0.0)
+    right = min(float(xs.max()) + 2.0, float(PROBE_SIZE))
+    top = max(float(ys.min()) - 1.0, 0.0)
+    bottom = min(float(ys.max()) + 2.0, float(PROBE_SIZE))
+    side = max(right - left, bottom - top) / (1.0 - 2.0 * ICON_MARGIN)
+    cx, cy = (left + right) / 2.0, (top + bottom) / 2.0
+    # probe pixels -> SVG units (the probe stretches the viewBox over the whole square)
+    kx, ky = full.width() / PROBE_SIZE, full.height() / PROBE_SIZE
+    return QRectF(full.x() + (cx - side / 2.0) * kx, full.y() + (cy - side / 2.0) * ky,
+                  side * kx, side * ky)
+
 
 def render(renderer: QSvgRenderer, size: int) -> QImage:
+    """Draw the renderer's current view box (set by main) into a size x size image."""
     image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(QColor(0, 0, 0, 0))
     painter = QPainter(image)
@@ -69,6 +105,7 @@ def main() -> int:
     if not renderer.isValid():
         print(f"invalid SVG: {svg}", file=sys.stderr)
         return 1
+    renderer.setViewBox(artwork_square(renderer))       # fill the artwork's own extent
     pngs: dict[int, bytes] = {}
     for s in sorted(set(app_icon.SIZES) | set(ICO_SIZES)):
         data = png_bytes(render(renderer, s))

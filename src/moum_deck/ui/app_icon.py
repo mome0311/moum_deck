@@ -1,7 +1,7 @@
 """The app icon (title bar, taskbar, dialogs, placeholder splash).
 
 Source artwork: ui/icons/moum_icon.svg (copied from the design folder). The PNG sizes and
-the multi-size Windows icon ui/icons/moum_deck.ico are rendered from it; point the
+the multi-size Windows icon ui/icons/moum_deck.ico are rendered from it, drawn to fill the artwork's extent (margin: ICON_MARGIN in the tool); point the
 packaging tool's exe / installer icon at moum_deck.ico. To update the icon, replace the
 SVG and regenerate the PNGs and the .ico (same file names) with `python tools/render_app_icon.py`.
 """

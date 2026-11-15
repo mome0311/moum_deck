@@ -12,6 +12,18 @@ def test_icon_files_and_qicon(qapp):
     assert icon.pixmap(32, 32).width() == 32
 
 
+def test_png_artwork_fills_the_image(qapp):
+    """The 256px PNG's opaque area spans (almost) the whole image, like moum player's icon."""
+    from PySide6.QtGui import QImage
+    img = QImage(str(ai.ICON_DIR / "moum_icon_256.png")).convertToFormat(QImage.Format.Format_RGBA8888)
+    w, h = img.width(), img.height()
+    alpha = bytes(img.constBits())[3::4]
+    cols = [x for x in range(w) if any(alpha[y * w + x] > 8 for y in range(h))]
+    rows = [y for y in range(h) if any(alpha[y * w + x] > 8 for x in range(w))]
+    assert (cols[-1] - cols[0] + 1) / w >= 0.97
+    assert (rows[-1] - rows[0] + 1) / h >= 0.97
+
+
 def test_ico_has_every_windows_size():
     data = ai.ICO_PATH.read_bytes()
     reserved, kind, count = struct.unpack("<HHH", data[:6])
