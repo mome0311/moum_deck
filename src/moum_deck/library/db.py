@@ -188,6 +188,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _is_locked(exc: BaseException) -> bool:
+    """Another connection (moum player writing) held the file past the busy timeout: the file
+    is fine, only not available right now."""
+    msg = str(exc).lower()
+    return isinstance(exc, sqlite3.OperationalError) and ("locked" in msg or "busy" in msg)
+
+
 def _is_corruption(exc: sqlite3.Error) -> bool:
     """A damaged / non-database file (as opposed to a locked or read-only one)."""
     msg = str(exc).lower()
@@ -301,6 +308,11 @@ def open_store(db_path: Path, allow_recreate: bool = True, wal: bool = False) ->
         raise LibraryOpenError(f"cannot open database: {first}") from first
     logger.error("library database %s unusable (%s); using a temporary in-memory library", db_path.name, first)
     store = LibraryStore(":memory:")
+    if _is_locked(first):
+        # only busy, not broken: LibraryManager.reopen_local_if_free() switches to the real file
+        # as soon as the other app lets go (while nothing was changed in the stand-in)
+        store.locked_fallback = True
+        return store, f"in use by another app ({first}); opened as soon as it is free"
     if in_use:
         # what the user is told (ui: "local_in_use"): another app such as moum player has it open
         store.damaged_in_use = True
@@ -322,6 +334,7 @@ class LibraryStore:
         self.db_path = Path(str(db_path))
         self.wal = False
         self.damaged_in_use = False       # set by open_store: the fallback for a damaged file held open elsewhere
+        self.locked_fallback = False      # set by open_store: the stand-in while the real file is locked
         self._data_version: int | None = None
         if not self.in_memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -341,6 +354,11 @@ class LibraryStore:
                 self._data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
             except sqlite3.Error:
                 self._data_version = None
+        self._changes_after_open = self._conn.total_changes
+
+    def untouched(self) -> bool:
+        """Nothing was written through this store since it was opened (the schema aside)."""
+        return not self.closed and self._conn.total_changes == self._changes_after_open
 
     def _enable_wal(self):
         if is_network_path(self.db_path):

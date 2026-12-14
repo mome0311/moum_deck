@@ -140,6 +140,7 @@ RIGHT_COLUMN = ["2", "4"]  # B, D
 UI_REFRESH_MS = 100   # labels, buttons, pads, library markers (~10 Hz is plenty for text)
 MOTION_REFRESH_MS = 16  # waveforms, jog platters, meters (~60 fps)
 CLOCK_REFRESH_MS = 1000
+LOCAL_REOPEN_EVERY_MS = 10000   # how often a locked-at-start-up library file is tried again
 AUDIO_ERROR_MESSAGE_MS = 5000   # an audio error's status bar note (checked once a second)
 SAVED_POLL_MS = 250   # audio-only recording on a slow disk: how often to look whether its file is closed
 MIX_VIDEO_AUDIO_WAIT_SEC = 120.0  # how long the video worker waits for the WAV to be written (close joins 180 s)
@@ -173,23 +174,20 @@ class MainWindow(QMainWindow):
         self._job_source_id: int | None = None   # the library source the running scan / import reads
         self._job_state: dict | None = None      # what Settings > Library shows for the running job
         self._master_info: tuple | None = None   # (owner, auto, frames, ms) of the master output labels
-        try:    # a library from before sources were recorded gets its source list once
-            if library_sources.ensure_sources(self.library.stores["local"][0], self.settings.library_folders,
-                                              self.settings.itunes_xml_path):
-                self._sync_settings_sources()
-        except Exception:  # noqa: BLE001 - the source list is informational; never block start-up
-            logger.exception("could not derive the library sources")
         # folders another app (moum player) registers in library_sources are scanned once, by us
         # (D6): sources recorded until now count as known; ids we record ourselves are skipped
         self._own_source_ids: set[int] = set()
         self._source_check_due = True            # also look once after start-up (registered while we were closed)
         # files whose tags another app rewrote (rescan_requests, R2): also once after start-up
         self._rescan_check_due = True
-        try:
-            if not self.library.stores["local"][0].in_memory:
-                library_sources.init_source_cursor(self.library.stores["local"][0])
-        except Exception:  # noqa: BLE001 - never block start-up
-            logger.exception("could not initialise the library source cursor")
+        self._init_local_library_sources()
+        # the library file was locked at start-up (moum player writing): a stand-in is used, and
+        # the real file is taken as soon as it is free
+        self._local_reopen_timer = QTimer(self)
+        self._local_reopen_timer.setInterval(LOCAL_REOPEN_EVERY_MS)
+        self._local_reopen_timer.timeout.connect(self._try_reopen_local_library)
+        if self.library.waiting_for_local():
+            self._local_reopen_timer.start()
 
         self._relay = _BackgroundEventRelay()
         self._relay.controller_status_changed.connect(self._on_controller_status_change)
@@ -1967,12 +1965,55 @@ class MainWindow(QMainWindow):
             else:
                 bus.set_identity(tr("Not connected"), theme.GROOVE)
 
+    def _init_local_library_sources(self):
+        """The local library's source list (from settings, for a library from before sources were
+        recorded) and the cursor for folders other apps register. Not for a temporary stand-in:
+        it runs again once the real library is open."""
+        store = self.library.stores["local"][0]
+        if store.in_memory:
+            return
+        try:    # a library from before sources were recorded gets its source list once
+            if library_sources.ensure_sources(store, self.settings.library_folders,
+                                              self.settings.itunes_xml_path):
+                self._sync_settings_sources()
+        except Exception:  # noqa: BLE001 - the source list is informational; never block start-up
+            logger.exception("could not derive the library sources")
+        try:
+            library_sources.init_source_cursor(store)
+        except Exception:  # noqa: BLE001 - never block start-up
+            logger.exception("could not initialise the library source cursor")
+
+    def _try_reopen_local_library(self):
+        """Every few seconds while the library file was locked at start-up: take the real one
+        as soon as it is free. Stops for good once something was saved in the stand-in (it
+        would be lost by the switch - the start-up warning said changes are not saved)."""
+        if self._job_kind is not None:
+            return                                   # a job is reading the stand-in: not now
+        if not self.library.waiting_for_local():
+            self._local_reopen_timer.stop()
+            return
+        if not self.library.reopen_local_if_free():
+            return
+        self._local_reopen_timer.stop()
+        self._source_check_due = self._rescan_check_due = True
+        self._init_local_library_sources()
+        self._report_library_problems()
+        self._refresh_library_view()
+        self.statusBar().showMessage(tr("The library is open now: changes are saved again."), 8000)
+
     def _report_library_problems(self):
         """Tell the user about a library database that was damaged / unreadable (and what was
         done about it) or written by a newer moum deck - found when it was opened."""
         for kind, mount, detail in self.library.take_problems():
             if kind == "local":
                 self._warn(tr("Library"), tr("The library database could not be used: {detail}", detail=detail))
+            elif kind == "local_locked":
+                self._warn(tr("Library"), tr(
+                    "The library database is in use by another app (such as moum player), so a temporary "
+                    "library is used for now. moum deck opens the real one by itself as soon as it is free. "
+                    "Changes made until then are not saved; if you make any, restart moum deck to open the "
+                    "real library."))
+                logger.info("library locked at start-up: %s", detail)
             elif kind == "local_in_use":
                 self._warn(tr("Library"), tr(
                     "The library database is damaged and could not be set aside, possibly because another app "
@@ -1988,7 +2029,8 @@ class MainWindow(QMainWindow):
     def _on_usb_change(self, added: list[RemovableVolume], removed: list[RemovableVolume]):
         for vol in added:
             try:
-                self.library.add_usb_store(vol.mountpoint)
+                if not self.library.add_usb_store(vol.mountpoint):
+                    continue                  # no moum deck library on it: the drive is left alone
             except Exception as exc:  # noqa: BLE001 - must not crash on unreadable media
                 self._warn(tr("USB drive"), tr("Could not read {mount}: {exc}", mount=vol.mountpoint, exc=exc))
                 continue

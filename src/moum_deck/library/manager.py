@@ -4,6 +4,8 @@ within its own store (F-16: a USB's cue points/loops/grid/playlists stay on that
 """
 from __future__ import annotations
 
+import logging
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +13,8 @@ from pathlib import Path
 from .db import LibraryStore, open_store
 from .models import Track
 from .paths import local_library_db_path, track_file_path, usb_store_db_path
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -103,19 +107,54 @@ class LibraryManager:
         store, problem = open_store(local_library_db_path(), wal=True)
         self.stores["local"] = (store, None)
         if problem:
-            # "local_in_use": damaged, and another app (moum player) holds the file open
-            self.problems.append(("local_in_use" if store.damaged_in_use else "local", "", problem))
+            # "local_in_use": damaged, and another app (moum player) holds the file open;
+            # "local_locked": only busy - reopen_local_if_free() takes the real file later
+            kind = "local_in_use" if store.damaged_in_use else "local_locked" if store.locked_fallback else "local"
+            self.problems.append((kind, "", problem))
         elif store.newer_schema:
             self.problems.append(("newer", "", ""))
 
-    def add_usb_store(self, mountpoint: str):
+    def waiting_for_local(self) -> bool:
+        """The local library is a stand-in because the real file was locked at start-up, and
+        nothing has been written to the stand-in yet (so switching loses nothing)."""
+        store = self.stores["local"][0]
+        return store.in_memory and store.locked_fallback and store.untouched()
+
+    def reopen_local_if_free(self) -> bool:
+        """While waiting_for_local(): try the real local library again; True when it is open now
+        (the stand-in is closed - callers refresh what they show). A still-locked file costs one
+        busy timeout at most, so call this from a slow timer."""
+        if not self.waiting_for_local():
+            return False
+        try:
+            real = LibraryStore(local_library_db_path(), wal=True)
+        except (sqlite3.Error, OSError) as exc:
+            logger.info("local library still not available: %s", exc)
+            return False
+        stand_in = self.stores["local"][0]
+        self.stores["local"] = (real, None)
+        self._browse = None
+        stand_in.close()
+        logger.info("local library opened after it was in use at start-up")
+        if real.newer_schema:
+            self.problems.append(("newer", "", ""))
+        return True
+
+    def add_usb_store(self, mountpoint: str, create: bool = False) -> bool:
+        """Open the moum deck library of a USB drive that has one (`<drive>/.moum_deck/library.db`);
+        False for any other drive, which is left untouched - a camera's SD card or a read-only
+        medium gets no folder written to it. `create`: make the library when it is missing."""
         if mountpoint in self.stores:          # already open (duplicate plug event)
-            return
+            return True
         root = Path(mountpoint)
-        store, _problem = open_store(usb_store_db_path(root), allow_recreate=False)   # raises LibraryOpenError
+        db_path = usb_store_db_path(root)
+        if not create and not db_path.is_file():
+            return False
+        store, _problem = open_store(db_path, allow_recreate=False)   # raises LibraryOpenError
         self.stores[mountpoint] = (store, root)
         if store.newer_schema:
             self.problems.append(("newer", mountpoint, ""))
+        return True
 
     def remove_usb_store(self, mountpoint: str):
         entry = self.stores.pop(mountpoint, None)

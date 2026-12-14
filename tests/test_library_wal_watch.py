@@ -386,3 +386,120 @@ def test_two_processes_read_and_write_concurrently(tmp_path, pre_created):
         c.close()
     wal = Path(str(db) + "-wal")
     assert not wal.exists() or wal.stat().st_size == 0
+
+
+
+# ---- M6: a USB drive without a moum deck library is never written to -------------------------
+def test_a_drive_without_a_moum_deck_library_is_left_alone(tmp_path):
+    card = tmp_path / "camera_sd"
+    (card / "DCIM").mkdir(parents=True)
+    m = LibraryManager()
+    assert m.add_usb_store(str(card)) is False
+    assert str(card) not in m.stores
+    assert sorted(p.name for p in card.iterdir()) == ["DCIM"]                 # no .moum_deck folder made
+    stick = tmp_path / "dj_stick"
+    LibraryStore(paths.usb_store_db_path(stick)).close()                      # a drive moum deck prepared
+    assert m.add_usb_store(str(stick)) is True and str(stick) in m.stores
+    assert m.add_usb_store(str(card), create=True) is True                    # only when asked to
+    assert paths.usb_store_db_path(card).is_file()
+    m.close_all()
+
+
+def test_main_window_ignores_a_plugged_drive_without_a_library(qtbot, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from moum_deck.library.usb import RemovableVolume
+    from moum_deck.ui.main_window import MainWindow
+
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a))
+    w = MainWindow()
+    qtbot.addWidget(w)
+    try:
+        card = tmp_path / "camera_sd"
+        card.mkdir()
+        w._on_usb_change([RemovableVolume(str(card), "sdb1", "vfat")], [])
+        assert str(card) not in w.library.stores and list(card.iterdir()) == [] and warned == []
+        w._on_usb_change([], [RemovableVolume(str(card), "sdb1", "vfat")])   # pulled again: no error
+    finally:
+        _close_window(w)
+
+
+# ---- M7: a library file locked at start-up is taken as soon as it is free --------------------
+@pytest.fixture
+def short_busy_timeout(monkeypatch):
+    from moum_deck.library import db as dbmod
+    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_MS", 200)
+
+
+def _lock(path):
+    blocker = sqlite3.connect(path)
+    blocker.execute("BEGIN EXCLUSIVE")
+    return blocker
+
+
+def test_a_library_locked_at_start_up_is_opened_once_free(tmp_path, short_busy_timeout):
+    db = paths.local_library_db_path()
+    s = LibraryStore(db)                                  # rollback journal: a writer locks readers out
+    s.upsert_track(Track(id=None, rel_path=str(tmp_path / "a.wav"), title="kept"))
+    s.close()
+    blocker = _lock(db)
+    try:
+        m = LibraryManager()
+        assert m.stores["local"][0].in_memory
+        assert [k for k, _m, _d in m.take_problems()] == ["local_locked"]
+        assert m.waiting_for_local()
+        assert m.reopen_local_if_free() is False                            # still locked: keep waiting
+        assert m.waiting_for_local()
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert m.reopen_local_if_free() is True
+    store = m.stores["local"][0]
+    assert not store.in_memory and [t.title for t in store.all_tracks()] == ["kept"]
+    assert [r.track.title for r in m.browse(playable_only=False).rows] == ["kept"]
+    assert not m.waiting_for_local() and m.reopen_local_if_free() is False
+    m.close_all()
+
+
+def test_a_stand_in_with_changes_is_kept(tmp_path, short_busy_timeout):
+    db = paths.local_library_db_path()
+    LibraryStore(db).close()
+    blocker = _lock(db)
+    try:
+        m = LibraryManager()
+        m.stores["local"][0].create_playlist("made while locked")
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert not m.waiting_for_local()
+    assert m.reopen_local_if_free() is False                                # switching would lose it
+    assert m.stores["local"][0].in_memory
+    m.close_all()
+
+
+def test_main_window_switches_to_the_library_once_it_is_free(qtbot, tmp_path, monkeypatch, short_busy_timeout):
+    from PySide6.QtWidgets import QMessageBox
+    from moum_deck.ui.main_window import MainWindow
+
+    db = paths.local_library_db_path()
+    s = LibraryStore(db)                                  # rollback journal: a writer locks readers out
+    s.upsert_track(Track(id=None, rel_path=str(tmp_path / "a.wav"), title="kept"))
+    s.close()
+    warned = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
+    blocker = _lock(db)
+    try:
+        w = MainWindow()
+        qtbot.addWidget(w)
+    finally:
+        blocker.rollback()
+        blocker.close()
+    try:
+        assert w.library.stores["local"][0].in_memory and w._local_reopen_timer.isActive()
+        assert any("temporary library is used for now" in t for t in warned)
+        w._try_reopen_local_library()
+        assert not w.library.stores["local"][0].in_memory and not w._local_reopen_timer.isActive()
+        assert [t.title for t in w.library_widget.model.tracks] == ["kept"]
+        assert "changes are saved again" in w.statusBar().currentMessage()
+    finally:
+        _close_window(w)

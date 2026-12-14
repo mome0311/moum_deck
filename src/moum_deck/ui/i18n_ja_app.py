@@ -85,6 +85,14 @@ JA_MAIN = {
         "ライブラリのデータベースが壊れていますが、退避できませんでした。moum playerなど他のアプリが"
         "データベースを開いている可能性があります。そのアプリを終了してからmoum deckを起動し直してください。"
         "それまでは一時的なライブラリを使うため、変更は保存されません。\n\n{detail}",
+    "The library database is in use by another app (such as moum player), so a temporary "
+    "library is used for now. moum deck opens the real one by itself as soon as it is free. "
+    "Changes made until then are not saved; if you make any, restart moum deck to open the "
+    "real library.":
+        "ライブラリのデータベースを他のアプリ（moum playerなど）が使用中のため、今は一時的なライブラリを"
+        "使っています。使えるようになったら、moum deckが自動で本来のライブラリに切り替えます。"
+        "それまでの変更は保存されません。変更した場合は、moum deckを起動し直すと本来のライブラリが開きます。",
+    "The library is open now: changes are saved again.": "ライブラリを開けました。変更はまた保存されます。",
     "Scanning a folder another app added: {path}": "他のアプリが追加したフォルダをスキャンしています: {path}",
     "{mount} was written by a newer moum deck. It can be read, but update this app to be safe.":
         "{mount}は新しいバージョンのmoum deckで作成されています。読み込めますが、安全のためアプリを更新してください。",

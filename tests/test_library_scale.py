@@ -205,7 +205,7 @@ def _manager_with_usb(tmp_path):
     mgr = LibraryManager()
     usb = tmp_path / "usbdrive"
     usb.mkdir()
-    mgr.add_usb_store(str(usb))
+    mgr.add_usb_store(str(usb), create=True)
     return mgr, str(usb)
 
 
@@ -394,7 +394,7 @@ def test_search_filters_in_memory_and_keeps_rows_consistent(window, qtbot):
 def test_history_includes_tracks_played_from_a_usb_drive(window, qtbot, tmp_path):
     usb = tmp_path / "stick"
     usb.mkdir()
-    window.library.add_usb_store(str(usb))
+    window.library.add_usb_store(str(usb), create=True)
     ustore = window.library.stores[str(usb)][0]
     uid = ustore.upsert_track(Track(id=None, rel_path="song.mp3", title="From USB", added_at="x"))
     window._refresh_library_view()
