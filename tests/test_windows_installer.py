@@ -19,6 +19,7 @@ def _load():
 
 bi = _load()
 CFG = bi.load_config(ROOT / "packaging" / "windows" / "installer.toml")
+UNPINNED = {**CFG, "python": {**CFG["python"], "md5": "", "sha256": ""}}   # a stand-in zip has neither
 
 
 def _iss(tmp_path):
@@ -73,7 +74,7 @@ def test_staging_puts_the_app_on_the_bundled_pythons_path(tmp_path):
         z.writestr("python312.zip", "")
         z.writestr("pythonw.exe", "")
     work = tmp_path / "work"
-    assert bi.build(CFG, "9.8.7", stage_only=True, skip_deps=True, python_zip=zpath,
+    assert bi.build(UNPINNED, "9.8.7", stage_only=True, skip_deps=True, python_zip=zpath,
                     work=work, out_dir=tmp_path / "dist") is None
     pth = (work / "stage" / "python" / "python312._pth").read_text(encoding="utf-8").splitlines()
     assert pth == ["python312.zip", ".", r"Lib\site-packages", r"..\app", "import site"]
@@ -86,7 +87,36 @@ def test_staging_puts_the_app_on_the_bundled_pythons_path(tmp_path):
 def test_a_pinned_python_checksum_is_enforced(tmp_path):
     zpath = tmp_path / "embed.zip"
     zpath.write_bytes(b"not the real python")
-    cfg = {**CFG, "python": {**CFG["python"], "sha256": "0" * 64}}
-    with pytest.raises(bi.BuildError):
+    cfg = {**UNPINNED, "python": {**UNPINNED["python"], "sha256": "0" * 64}}
+    with pytest.raises(bi.BuildError, match="sha256"):
         bi.fetch_python(cfg, tmp_path / "cache", zpath)
     assert zpath.exists()                      # a file the caller gave is never deleted
+
+
+def test_the_python_zip_must_match_python_orgs_md5(tmp_path):
+    assert CFG["python"]["md5"] == "fe8ef205f2e9c3ba44d0cf9954e1abd3"   # 3.12.10 embed-amd64, python.org
+    zpath = tmp_path / "embed.zip"
+    zpath.write_bytes(b"not the real python")
+    with pytest.raises(bi.BuildError, match="md5"):
+        bi.fetch_python(CFG, tmp_path / "cache", zpath)
+    cfg = {**UNPINNED, "python": {**UNPINNED["python"], "md5": bi.digest_of(zpath, "md5"),
+                                  "sha256": bi.sha256_of(zpath)}}
+    assert bi.fetch_python(cfg, tmp_path / "cache", zpath, require_pin=True) == zpath
+
+
+def test_a_release_build_needs_the_python_sha256_pinned(tmp_path, capsys):
+    zpath = tmp_path / "embed.zip"
+    zpath.write_bytes(b"stand-in")
+    with pytest.raises(bi.BuildError, match="release build"):
+        bi.fetch_python(UNPINNED, tmp_path / "cache", zpath, require_pin=True)
+    assert bi.fetch_python(UNPINNED, tmp_path / "cache", zpath) == zpath   # a test build only warns
+    assert "WARNING" in capsys.readouterr().out
+
+
+def test_the_tag_build_asks_for_the_pin(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(bi, "check_build_python", lambda v: None)
+    monkeypatch.setattr(bi, "build", lambda *a, **k: seen.update(k))
+    version = bi.read_version(CFG)
+    assert bi.main(["--tag", f"v{version}", "--stage-only"]) == 0 and seen["require_pin"] is True
+    assert bi.main(["--stage-only"]) == 0 and seen["require_pin"] is False

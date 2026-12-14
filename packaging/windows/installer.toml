@@ -29,8 +29,11 @@ desktop_icon = true                # offered as an unticked option on the last p
 # run on the same X.Y so the installed wheels match it. 3.12: python-rtmidi 1.5.8 has no
 # wheels for 3.13 and later.
 version = "3.12.10"
-# sha256 of python-<version>-embed-amd64.zip, from the release page on python.org.
-# Empty: the build prints the value it downloaded and goes on (set it to pin the download).
+# md5 of python-<version>-embed-amd64.zip as python.org's release page lists it (the page has
+# no sha256). The build checks it on every download.
+md5 = "fe8ef205f2e9c3ba44d0cf9954e1abd3"
+# sha256 of the same zip, computed by a build whose md5 matched (the build prints it). Release
+# builds (--tag) stop when this is empty; test builds only warn.
 sha256 = ""
 
 [dependencies]

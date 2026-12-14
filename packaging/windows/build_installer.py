@@ -82,15 +82,21 @@ def check_build_python(want: str) -> None:
         raise BuildError(f"run this with Python {want} (X.Y), not {have}: the wheels must match the bundled Python")
 
 
-def sha256_of(path: Path) -> str:
-    h = hashlib.sha256()
+def digest_of(path: Path, algorithm: str = "sha256") -> str:
+    h = hashlib.new(algorithm)
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def fetch_python(cfg: dict, cache: Path, local_zip: Path | None = None) -> Path:
+def sha256_of(path: Path) -> str:
+    return digest_of(path, "sha256")
+
+
+def fetch_python(cfg: dict, cache: Path, local_zip: Path | None = None, require_pin: bool = False) -> Path:
+    """The embeddable Python zip, checked against [python] md5 (the value python.org publishes) and
+    sha256 (pinned here once the md5 matched). require_pin (release builds): sha256 must be set."""
     version = cfg["python"]["version"]
     cache.mkdir(parents=True, exist_ok=True)
     target = local_zip or cache / f"python-{version}-embed-amd64.zip"
@@ -103,11 +109,22 @@ def fetch_python(cfg: dict, cache: Path, local_zip: Path | None = None) -> Path:
         tmp.replace(target)
     digest = sha256_of(target)
     pinned = (cfg["python"].get("sha256") or "").lower()
+    official_md5 = (cfg["python"].get("md5") or "").lower()
+    md5 = digest_of(target, "md5")
+    if official_md5 and md5 != official_md5:
+        if local_zip is None:
+            target.unlink()
+        raise BuildError(f"{target.name}: md5 {md5} does not match python.org's {official_md5}")
     if pinned and digest != pinned:
         if local_zip is None:
             target.unlink()
         raise BuildError(f"{target.name}: sha256 {digest} does not match the pinned {pinned}")
+    if official_md5:
+        print(f"{target.name}: md5 matches python.org ({md5})")
     if not pinned:
+        if require_pin:
+            raise BuildError(f"[python] sha256 is not set; a release build needs it pinned "
+                             f"({target.name} has sha256 {digest})")
         print(f"WARNING: [python] sha256 is not set; {target.name} has sha256 {digest}")
     return target
 
@@ -274,7 +291,8 @@ def find_iscc() -> Path:
 
 
 def build(cfg: dict, version: str, stage_only: bool, skip_deps: bool,
-          python_zip: Path | None = None, work: Path | None = None, out_dir: Path | None = None) -> Path | None:
+          python_zip: Path | None = None, work: Path | None = None, out_dir: Path | None = None,
+          require_pin: bool = False) -> Path | None:
     work = work or ROOT / "build" / "windows-installer"
     stage = work / "stage"
     out_dir = out_dir or ROOT / "dist"
@@ -284,7 +302,7 @@ def build(cfg: dict, version: str, stage_only: bool, skip_deps: bool,
     python_dir.mkdir(parents=True)
     app_dir.mkdir(parents=True)
 
-    with zipfile.ZipFile(fetch_python(cfg, work / "cache", python_zip)) as z:
+    with zipfile.ZipFile(fetch_python(cfg, work / "cache", python_zip, require_pin)) as z:
         z.extractall(python_dir)
     write_pth(python_dir)
     site_packages = python_dir / "Lib" / "site-packages"
@@ -327,7 +345,8 @@ def main(argv: list[str] | None = None) -> int:
             check_tag(version, args.tag)
         if not args.skip_deps:
             check_build_python(cfg["python"]["version"])
-        build(cfg, version, args.stage_only, args.skip_deps, args.python_zip)
+        build(cfg, version, args.stage_only, args.skip_deps, args.python_zip,
+              require_pin=bool(args.tag))   # a release must ship the pinned Python
     except BuildError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
