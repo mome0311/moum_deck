@@ -1451,3 +1451,25 @@ def test_saved_note_waits_until_the_wav_is_really_written(qtbot, tmp_path, monke
     finally:
         w.audio_engine.recorder._recording = False
         _close(w)
+
+
+def test_audio_callback_errors_are_said_in_the_status_bar(qtbot, monkeypatch):
+    from moum_deck.ui.main_window import MainWindow
+    w = MainWindow()
+    try:
+        engine = w.audio_engine
+        w._check_audio_errors()
+        assert "Audio error" not in w.statusBar().currentMessage()        # none yet: nothing said
+        engine.callback_errors += 3
+        engine.last_callback_error = "ValueError: bad block"
+        w._check_audio_errors()
+        msg = w.statusBar().currentMessage()
+        assert "3 blocks" in msg and "ValueError: bad block" in msg
+        w.statusBar().clearMessage()
+        w._check_audio_errors()                                            # no new ones: not said again
+        assert w.statusBar().currentMessage() == ""
+        engine.callback_errors += 1
+        w._check_audio_errors()
+        assert "1 blocks" in w.statusBar().currentMessage()
+    finally:
+        _close(w)

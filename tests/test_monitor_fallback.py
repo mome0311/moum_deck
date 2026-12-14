@@ -166,3 +166,33 @@ def test_primary_output_stays_quiet_while_sending_even_with_cue_mixed_into_main(
 
 def test_monitor_hand_over_buffer_is_about_one_block():
     assert eng.ring_target_frames(2048) == 2560 and eng.ring_target_frames(256) == 320
+
+
+def test_soft_clip_bends_smoothly_and_the_same_way_in_every_block():
+    import numpy as np
+    x = np.linspace(-3.0, 3.0, 6001, dtype=np.float32)
+    y = eng.soft_clip(x.copy())
+    assert np.all(np.abs(y) <= 1.0)                                      # never past full scale
+    assert np.all(np.abs(y[np.abs(x) < 1.2]) < 1.0)                     # and only meets it far past it
+    quiet = np.abs(x) <= eng.SOFT_CLIP_KNEE
+    assert np.array_equal(y[quiet], x[quiet])                            # unchanged below the knee
+    assert np.all(np.diff(y) >= 0)                                       # monotonic: no folding
+    assert np.max(np.abs(np.diff(y))) <= np.max(np.abs(np.diff(x))) * 1.0001   # no jump at the knee
+    # the old rule: a block whose peak passed 1.0 was squashed as a whole, so a 0.8 sample came
+    # out about 2 dB lower in that block than in the next one. Now a sample's level does not
+    # depend on what else is in its block.
+    a = np.array([[0.8, 0.8], [1.05, 1.05]], np.float32)
+    b = np.array([[0.8, 0.8], [0.95, 0.95]], np.float32)
+    assert eng.soft_clip(a)[0, 0] == eng.soft_clip(b)[0, 0] == np.float32(0.8)
+
+
+def test_cue_into_main_keeps_quiet_material_level_across_a_loud_block():
+    import numpy as np
+    master = np.full((8, 2), 0.5, np.float32)
+    quiet_cue = np.full((8, 2), 0.3, np.float32)
+    loud_cue = quiet_cue.copy()
+    loud_cue[4] = 0.7                                   # one sample takes the sum over 1.0
+    q = eng.mix_cue_into_main(master, quiet_cue, None)
+    l = eng.mix_cue_into_main(master, loud_cue, None)
+    assert np.allclose(q[:4], 0.8) and np.allclose(l[:4], 0.8)          # the rest of the block is untouched
+    assert 0.9 < l[4, 0] < 1.0

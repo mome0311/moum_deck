@@ -59,6 +59,7 @@ def test_callback_error_gives_silence_and_keeps_the_stream_alive(monkeypatch):
     out = np.ones((128, 4), dtype=np.float32)
     callback(out, 128, None, None)            # must not raise
     assert np.all(out == 0) and engine.callback_errors == 1
+    assert engine.last_callback_error == "AttributeError: 'NoneType' object has no attribute 'end_sec'"
     callback(out, 128, None, None)            # and the next block works again
     assert engine.callback_errors == 1
 

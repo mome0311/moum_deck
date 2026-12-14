@@ -492,10 +492,25 @@ def mix_cue_into_main(master: np.ndarray, cue: np.ndarray, bus, mute_master: boo
     # mute_master: this PC sends its master to a partner and keeps its own speakers quiet - only
     # the pre-listen (the cued part) is heard here, never the master itself
     out = extra.copy() if mute_master else master + extra
-    peak = float(np.max(np.abs(out))) if out.size else 0.0
-    if peak > 1.0:
-        np.tanh(out, out=out)
+    soft_clip(out)
     return out
+
+
+SOFT_CLIP_KNEE = 0.9   # below this a sample passes unchanged; above it bends smoothly towards 1.0
+
+
+def soft_clip(block: np.ndarray, knee: float = SOFT_CLIP_KNEE) -> np.ndarray:
+    """Keep `block` inside (-1, 1) in place, sample by sample: unchanged up to `knee`, then a
+    tanh curve that meets the straight line with the same slope and never goes past 1.0. The same
+    curve every block - switching a whole-block tanh on and off at a peak of 1.0 made a level
+    step of about 2 dB between neighbouring blocks (heard as clicks or pumping)."""
+    mag = np.abs(block)
+    over = mag > knee
+    if over.any():
+        room = 1.0 - knee
+        bent = knee + room * np.tanh((mag[over] - knee) / room)
+        block[over] = np.copysign(bent, block[over]).astype(block.dtype, copy=False)
+    return block
 
 
 def same_output(main, monitor) -> bool:
@@ -555,6 +570,7 @@ class AudioEngine:
         self._cue_routes: dict[str, tuple[int, int]] = {}   # controller_id -> cue pair on the main stream
         self._cue_into_main: dict[str, bool] = {}   # controller_id -> cue mixed into the master output
         self.callback_errors = 0              # blocks that raised and were replaced by silence
+        self.last_callback_error = ""         # "ValueError: ..." of the latest one (shown by the window)
         self.dropout_count = 0                # output underflows + callback overruns (Auto buffer input)
         self._last_error_log = 0.0
 
@@ -761,9 +777,10 @@ class AudioEngine:
                 callback(outdata, frames, time_info, status)
                 if time.perf_counter() - t0 > frames / self.samplerate:
                     self.dropout_count += 1    # callback overran its own block period
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 outdata.fill(0)
                 self.callback_errors += 1
+                self.last_callback_error = f"{type(exc).__name__}: {exc}"
                 now = time.monotonic()
                 if now - self._last_error_log > 5.0:
                     self._last_error_log = now
