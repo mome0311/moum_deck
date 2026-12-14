@@ -36,3 +36,15 @@ update_check_cache.json
 *.mp3
 *.flac
 *.m4a
+
+# ---- development-only files: kept on this PC, not published ----
+# project notes / requests (docs/PJ_*), Claude Code agents, editor settings,
+# design source files (Affinity) and old UI mock-ups. _design/*.svg stays: tools/render_splash.py reads it.
+docs/PJ_*.md
+.claude/
+.vscode/
+_mock/
+*.af
+*.af~lock~
+_purge_backup/
+_tmp_*/
