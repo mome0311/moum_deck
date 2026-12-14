@@ -187,3 +187,63 @@ def test_stop_never_blocks_on_a_full_queue(tmp_path, monkeypatch):
         slow.gate.set()
     _wait_closed(slow.made[0])
     assert slow.made[0].writes == 3                # the queued blocks still reach the file
+
+
+def test_wait_closed_says_no_until_a_slow_disk_has_closed_the_file(tmp_path, monkeypatch):
+    slow = _slow_disk(monkeypatch)
+    rec = Recorder()
+    path = tmp_path / "a.wav"
+    rec.start(path, samplerate=44100)
+    rec.push(_block())
+    f = slow.made[0]
+    assert f.entered.wait(2.0)
+    assert rec.stop() == path                       # stop() gave up waiting: the disk is still busy
+    assert rec.wait_closed(path, timeout=0) is False
+    assert rec.wait_closed(timeout=0.05) is False
+    slow.gate.set()
+    assert rec.wait_closed(path, timeout=3.0) is True
+    assert f.closed and not f.closed_while_writing
+    assert rec.wait_closed(tmp_path / "other.wav", timeout=0) is True   # nothing of that name is open
+
+
+def _sleepy_soundfile(monkeypatch, delay):
+    """A real WAV writer whose write() takes `delay` seconds (a slow USB stick)."""
+    import moum_deck.audio.recorder as recorder_mod
+    import time as _t
+    real = sf.SoundFile
+
+    class Sleepy(real):
+        def write(self, data):
+            _t.sleep(delay)
+            return super().write(data)
+
+    monkeypatch.setattr(recorder_mod.sf, "SoundFile", Sleepy)
+    monkeypatch.setattr(recorder_mod, "STOP_WAIT_SEC", 0.05)
+    return real
+
+
+def test_closing_the_engine_on_a_slow_disk_leaves_a_complete_wav(tmp_path, monkeypatch):
+    real = _sleepy_soundfile(monkeypatch, 0.02)
+    engine = AudioEngine(["1", "2"])
+    path = tmp_path / "slow.wav"
+    engine.start_recording(path)
+    for _ in range(20):                             # about 0.4 s of writing behind the 0.05 s stop wait
+        engine.recorder.push(np.full((512, 2), 0.25, dtype=np.float32))
+    engine.close()                                  # the app quits right after this
+    with real(str(path)) as f:                      # the header is final: the full length reads back
+        assert f.frames == 20 * 512
+
+
+def test_a_block_pushed_behind_the_stop_mark_is_still_written(tmp_path):
+    rec = Recorder()
+    path = tmp_path / "late.wav"
+    rec.start(path, samplerate=44100)
+    job = rec._job
+    rec._recording = False                          # what stop() does first, while the audio thread...
+    job.stopping.set()
+    job.queue.put_nowait(None)
+    job.queue.put_nowait(np.full((256, 2), 0.1, dtype=np.float32))   # ...had already passed its check
+    rec._recording = True
+    rec.stop()
+    assert rec.wait_closed(path, timeout=3.0)
+    assert sf.info(str(path)).frames == 256

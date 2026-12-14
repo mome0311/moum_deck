@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -40,10 +41,16 @@ class _Job:
         self.stopping = threading.Event()
         self.closed = threading.Event()
 
+    def write(self, block: np.ndarray):
+        # PCM_16 wraps around instead of saturating: a master level above 1.0
+        # (limiter off) would come out as loud noise. Clip on the writer thread.
+        self.file.write(np.clip(np.nan_to_num(block), -1.0, 1.0))
+
 
 class Recorder:
     def __init__(self):
         self._job: _Job | None = None
+        self._unclosed: list[_Job] = []          # stopped or running recordings whose file is not closed yet
         self._thread: threading.Thread | None = None
         self._recording = False
         self._dropped_blocks = 0
@@ -81,6 +88,7 @@ class Recorder:
         self._tap = None
         self._pushed_frames = 0
         self._job = job                          # a fresh queue: nothing of an earlier recording is in it
+        self._unclosed = [j for j in self._unclosed if not j.closed.is_set()] + [job]
         self._recording = True
         self._thread = threading.Thread(target=self._writer_loop, args=(job,), daemon=True,
                                         name="recorder-writer")
@@ -136,16 +144,17 @@ class Recorder:
                         break
                     continue
                 if block is None:
+                    # a block the audio thread pushed while stop() ran can sit behind the stop mark:
+                    # write it too, rather than lose the last few milliseconds
+                    while True:
+                        try:
+                            block = job.queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if block is not None:
+                            self._write_block(job, block)
                     break
-                try:
-                    # PCM_16 wraps around instead of saturating: a master level above 1.0
-                    # (limiter off) would come out as loud noise. Clip on the writer thread.
-                    job.file.write(np.clip(np.nan_to_num(block), -1.0, 1.0))
-                    if self._job is job:
-                        self._frames_written += block.shape[0]
-                except Exception as exc:  # noqa: BLE001 - surfaced via write_error, never raised
-                    if self._job is job:
-                        self._write_error = str(exc)
+                self._write_block(job, block)
         finally:
             try:
                 job.file.close()
@@ -153,6 +162,15 @@ class Recorder:
                 if self._job is job:
                     self._write_error = str(exc)
             job.closed.set()
+
+    def _write_block(self, job: _Job, block: np.ndarray):
+        try:
+            job.write(block)
+            if self._job is job:
+                self._frames_written += block.shape[0]
+        except Exception as exc:  # noqa: BLE001 - surfaced via write_error, never raised
+            if self._job is job:
+                self._write_error = str(exc)
 
     def stop(self) -> Path | None:
         if not self._recording:
@@ -171,3 +189,20 @@ class Recorder:
             # a very slow disk: the writer keeps going and closes the file when it is done
             logger.warning("recording to %s is still being written after %.0f s", job.path, STOP_WAIT_SEC)
         return job.path
+
+    def wait_closed(self, path: Path | str | None = None, timeout: float | None = None) -> bool:
+        """Wait until the file of the recording at `path` (or of every recording, with no path) has
+        been fully written and closed. True when it is; False when `timeout` seconds ran out first.
+        timeout=0 only looks. A stopped recording on a slow disk is still being written after stop()
+        returns: read the file (mix video, the "saved" note) or quit the app only once this is True."""
+        want = None if path is None else Path(path)
+        jobs = [j for j in tuple(self._unclosed) if want is None or j.path == want]
+        if timeout is None:
+            for job in jobs:
+                job.closed.wait()
+            return True
+        deadline = time.monotonic() + timeout
+        for job in jobs:
+            if not job.closed.wait(max(0.0, deadline - time.monotonic())):
+                return False
+        return True
