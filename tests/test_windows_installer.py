@@ -95,6 +95,8 @@ def test_a_pinned_python_checksum_is_enforced(tmp_path):
 
 def test_the_python_zip_must_match_python_orgs_md5(tmp_path):
     assert CFG["python"]["md5"] == "fe8ef205f2e9c3ba44d0cf9954e1abd3"   # 3.12.10 embed-amd64, python.org
+    # pinned from the CI build whose download matched that md5
+    assert CFG["python"]["sha256"] == "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
     zpath = tmp_path / "embed.zip"
     zpath.write_bytes(b"not the real python")
     with pytest.raises(bi.BuildError, match="md5"):
