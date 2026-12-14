@@ -1,0 +1,62 @@
+# Settings for packaging/windows/build_installer.py: everything app-specific is here, so
+# the same build script and workflow can be copied into another app's repository and
+# only this file changes. Paths are relative to the repository root.
+
+[app]
+name = "moum_deck"                 # Add/Remove Programs name, install folder, file names
+display_name = "moum deck"         # shortcut and "Launch ..." text
+publisher = "moum"
+# The AppId of the installed app. It must stay the same for every release: a different
+# AppId installs a second copy instead of updating. Keep the GUID only (no braces).
+app_id = "B8EFDC53-6640-5B74-B2A2-44741DF059B5"
+# Windows AppUserModelID the app sets on its window (ui/app_icon.py APP_ID), so a pinned
+# shortcut and the running window share one taskbar button.
+app_user_model_id = "moum.deck"
+# Where it goes: per-user, no admin rights (Inno Setup constant, not a real path).
+install_dir = "{localappdata}\\Programs\\moum_deck"
+icon = "src/moum_deck/ui/icons/moum_deck.ico"
+# Started as: <install dir>\python\pythonw.exe -m <module>
+module = "moum_deck.main"
+# Read the version from this file (a line like __version__ = "1.2.3").
+version_file = "src/moum_deck/__init__.py"
+# Installer file name; {name} and {version} are filled in.
+output_name = "{name}-{version}-Setup"
+languages = ["english", "japanese"]
+desktop_icon = true                # offered as an unticked option on the last page
+
+[python]
+# The bundled Python (the official "embeddable package" from python.org). The build must
+# run on the same X.Y so the installed wheels match it. 3.12: python-rtmidi 1.5.8 has no
+# wheels for 3.13 and later.
+version = "3.12.10"
+# md5 of python-<version>-embed-amd64.zip as python.org's release page lists it (the page has
+# no sha256). The build checks it on every download.
+md5 = "fe8ef205f2e9c3ba44d0cf9954e1abd3"
+# sha256 of the same zip, computed by a build whose md5 matched (the build prints it). Release
+# builds (--tag) stop when this is empty; test builds only warn.
+sha256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+
+[dependencies]
+requirements = "requirements.txt"
+# test-only packages that the installed app never needs
+exclude = ["pytest", "pytest-qt"]
+# Install another distribution in place of one (same version spec). PySide6 is
+# PySide6_Essentials (QtCore, QtGui, QtWidgets, QtSvg, ...) plus PySide6_Addons (WebEngine,
+# 3D, Multimedia, ...); the app only uses QtCore / QtGui / QtWidgets, and Addons would make
+# the installer about three times larger.
+swap = { "PySide6" = "PySide6_Essentials" }
+
+# After installing, the build imports these with the bundled Python (fails the build if one
+# does not import), so a missing DLL or package shows up here and not on a user's PC.
+[smoke]
+imports = [
+  "numpy", "scipy.signal", "sounddevice", "soundfile", "mutagen", "mido", "rtmidi",
+  "psutil", "PySide6.QtWidgets", "PySide6.QtSvg",
+  "moum_deck.controllers.hid_monitor",   # imports hid with the bundled hidapi.dll
+  "moum_deck.ui.main_window",
+]
+
+# Folders copied into <install dir>\app (put on the bundled Python's path).
+[[packages]]
+src = "src/moum_deck"
+dest = "moum_deck"

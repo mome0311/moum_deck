@@ -1,0 +1,82 @@
+# Builds the Windows installer (Setup.exe, Inno Setup + the bundled embeddable Python) with
+# packaging/windows/build_installer.py. Everything app-specific is in
+# packaging/windows/installer.toml.
+#
+# - push of a version tag (v1.2.3): builds the installer and attaches it to the release of
+#   the same tag, created as a DRAFT (see .github/scripts/attach-to-draft-release.sh). The
+#   release is published by hand once the macOS dmgs are on it too.
+# - push to a claude/ branch touching the packaging, or a manual run: test build only
+#   (Setup.exe kept as a workflow artifact for 7 days, nothing released).
+name: build-windows
+
+on:
+  push:
+    tags: ["v*"]
+    branches: ["claude/**"]
+    paths:
+      - "packaging/windows/**"
+      - ".github/workflows/build-windows.yml"
+      - "requirements.txt"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # must be the X.Y of [python] version in installer.toml (the script checks)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Inno Setup when the runner has none
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $tagArgs = @()
+          if ($env:GITHUB_REF -like "refs/tags/v*") { $tagArgs = @("--tag", $env:GITHUB_REF_NAME) }
+          python packaging/windows/build_installer.py @tagArgs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/*-Setup.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # shared with build-mac.yml: one draft per tag, never two created at once
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: installer
+
+      - name: Attach Setup.exe to the release of this tag (created as a draft)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -l installer
+          bash .github/scripts/attach-to-draft-release.sh "$GITHUB_REF_NAME" installer/*-Setup.exe

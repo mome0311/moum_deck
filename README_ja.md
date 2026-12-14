@@ -543,7 +543,7 @@ Help › Check for updates… からやり直すか、リリースのページ�
 - m4a / ALAC には Windows と同じく `ffmpeg` が必要です（Homebrew 等で入れて PATH に追加）。
 - .app / .dmg は GitHub Actions で作成します（バージョンのタグを push すると、Intel 用と Apple Silicon 用の .dmg）。
   タグのリリースがまだ無いときは**下書き（draft）**として作り、.dmg を添付します。アプリの更新確認は下書きを見ないので、
-  Windows のインストーラーとリリースノートを足してから、GitHub で手動で公開してください。アプリ内アップデートは、Mac では .dmg を開くところまでです（入れ替えは手動）。
+  同じタグで Windows のインストーラーも同じ下書きに付きます（§7-4）。リリースノートを足してから、GitHub で手動で公開してください。アプリ内アップデートは、Mac では .dmg を開くところまでです（入れ替えは手動）。
 - 署名は簡易署名（ad-hoc）のみで、Apple の Developer ID 署名と公証はしていません。ダウンロードした .app は Gatekeeper に止められるので、
   初回は システム設定 › プライバシーとセキュリティ の「このまま開く」、または `xattr -dr com.apple.quarantine "/Applications/moum deck.app"` で開きます
   （macOS 15 以降は右クリック →「開く」が使えません）。表示をなくすには Apple Developer Program の登録と、ビルドへの署名・公証の組み込みが必要です。
@@ -623,7 +623,17 @@ pytest 経由のテストでは自動で隔離されます。
 
 ### 7-4. パッケージ化のメモ
 
-このリポジトリには、インストーラーを作るツール設定は含まれていません。配布ビルドを作るときは次に注意してください。
+Windows のインストーラー（`moum_deck-<版>-Setup.exe`）は GitHub Actions（`.github/workflows/build-windows.yml`）で作ります。
+バージョンのタグ（`v1.2.3`）を push すると、Inno Setup と同梱の Python（python.org の embeddable 版）でインストーラーを作り、
+mac と同じ下書きのリリースに添付します。手元の Windows でも `python packaging/windows/build_installer.py` で作れます
+（`__version__` と同じ X.Y の Python と Inno Setup 6 が必要）。
+
+- アプリ名・AppId・インストール先・アイコン・Python の版などは `packaging/windows/installer.toml` だけにまとめています。
+  **AppId は変えないでください**（変えると上書き更新にならず、2 つ目のアプリとして入ります）。
+- インストール後の構成：`<インストール先>\python\pythonw.exe`（同梱 Python と依存パッケージ）と `<インストール先>\app\moum_deck\`（本体）。
+  ショートカットは `pythonw.exe -m moum_deck.main` を起動します。更新のたびに `python` と `app` のフォルダは丸ごと入れ替わります（設定やライブラリは `%APPDATA%` 側なので消えません）。
+
+配布ビルドを作るときは、次にも注意してください。
 
 - **`ui/fonts` と `ui/splash` のフォルダ全体を同梱する**（パッケージデータとして）。fonts が無いとOS標準の書体で表示され、
   splash が無いと仮の画面が出ます。splash の使い方は `src/moum_deck/ui/splash/README.txt` を参照。
@@ -634,7 +644,7 @@ pytest 経由のテストでは自動で隔離されます。
 - **`controllers/vendor/` も同梱する**（Windows 用 `hidapi.dll` と各 `THIRD_PARTY_NOTICE`。ライセンス表記を配布物に含める）。
 - **アップデートの確認先**は `src/moum_deck/updater.py` の `UPDATE_REPO`（`mome0311/moum_deck`）。ソースから実行するときだけ、
   環境変数 `MOUM_DECK_UPDATE_REPO` で上書きできます（配布ビルドでは無視）。
-- **mome_packager で配布する場合**：ショートカットが同梱の `pythonw.exe` で moum deck を直接起動します（仲介のランチャーはありません）。
+- **同梱 Python で配布する場合（上記の CI、以前の mome_packager も同じ形）**：ショートカットが同梱の `pythonw.exe` で moum deck を直接起動します（仲介のランチャーはありません）。
   リリースに添付するのは `moum_deck-<版>-Setup.exe`（Inno Setup）だけです。
 - **アプリ内アップデート（Windows）**：moum deck が Setup.exe をダウンロード・照合し、moum deck の終了を待ってから
   `/SILENT /SUPPRESSMSGBOXES /NORESTART /SP-` で実行します（ウィザードなし・進捗のみ）。`/SILENT` のインストーラーが moum deck を
