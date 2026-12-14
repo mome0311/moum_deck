@@ -21,7 +21,7 @@ numpy==2.5.3           # 波形・DSP処理
 scipy==1.18.1           # フィルタ設計・STFT（BPM/キー解析、EQ/フィルター）
 mutagen==1.48.1         # mp3/m4a/flac/wav/aiff のタグ・アートワーク読み書き
 mido==1.3.3             # MIDI
-python-rtmidi==1.5.8    # mido の MIDI I/O バックエンド
+python-rtmidi==1.5.8    # mido の MIDI I/O バックエンド（1.5.8 が最新。ビルド済み wheel は Python 3.12 まで）
 hid==1.0.9               # HID（Traktor Kontrol S2 MK3）。libusb/hidapi のPythonバインディング
 psutil==7.2.2            # USBメモリ（リムーバブルボリューム）検出、OS非依存の一次実装
 pytest==9.1.1            # テスト
