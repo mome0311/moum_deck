@@ -319,6 +319,26 @@ def test_each_new_lockout_of_the_same_address_lasts_longer(monkeypatch):
     assert svc._failures["10.0.0.9"][1] - clock[0] == pr.LOCKOUT_SEC                  # back to the first length
 
 
+def test_old_slips_are_forgotten_and_the_record_stays_small(monkeypatch):
+    svc = PartnerService(pr.new_id(), "PC", {}, lambda ev: None, discovery_port=0, broadcast=False)
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    for _ in range(pr.PIN_ATTEMPTS - 1):
+        svc._note_failure("10.0.0.9")                                                # two slips, no lockout
+    clock[0] += pr.FAILURE_FORGET_SEC + 1
+    for _ in range(pr.PIN_ATTEMPTS - 1):
+        svc._note_failure("10.0.0.9")                                                # two more, much later
+    assert not svc._locked_out("10.0.0.9")                                           # the first two were forgotten
+    svc._note_failure("10.0.0.9")
+    assert svc._locked_out("10.0.0.9")                                               # three close together still lock
+    for i in range(pr.MAX_FAILURE_RECORDS + 50):                                     # a LAN full of addresses
+        svc._note_failure(f"10.1.{i // 250}.{i % 250}")
+    assert len(svc._failures) <= pr.MAX_FAILURE_RECORDS
+    clock[0] += max(pr.FAILURE_FORGET_SEC, pr.LOCKOUT_MAX_SEC) + pr.LOCKOUT_MAX_SEC + 1   # past any lockout, then quiet
+    svc._note_failure("10.0.0.7")
+    assert list(svc._failures) == ["10.0.0.7"]                                       # nothing old is kept
+
+
 def test_a_second_connection_while_one_is_live_is_turned_away(pair):
     a, b = pair
     b.auto_pin = lambda: (wait_for(lambda: a.pin is not None) and a.pin)

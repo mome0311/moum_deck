@@ -117,7 +117,8 @@ class PartnerService:
         self._peers: dict[str, dict] = {}
         self._busy = False                 # a handshake or a link is running
         self._link: _Link | None = None
-        self._failures: dict[str, tuple[int, float, int]] = {}  # ip -> (failed PINs, refused until, lockouts so far)
+        # ip -> (failed pairings, refused until, lockouts so far, time of the last failure)
+        self._failures: dict[str, tuple[int, float, int, float]] = {}
         self._pin_wait: dict | None = None                     # the initiator's wait for the typed PIN
         self._audio = audio                                    # partner.audio.PartnerAudio (None: no audio)
         self._peer_listen: tuple[str, int] | None = None       # where the partner wants our audio sent
@@ -385,7 +386,7 @@ class PartnerService:
                              name="partner-incoming").start()
 
     def _locked_out(self, ip: str) -> bool:
-        count, until, _level = self._failures.get(ip, (0, 0.0, 0))
+        count, until, _level, _last = self._failures.get(ip, (0, 0.0, 0, 0.0))
         return count >= pr.PIN_ATTEMPTS and time.monotonic() < until
 
     def _note_failure(self, ip: str):
@@ -394,17 +395,33 @@ class PartnerService:
         doubled each time it is locked out again (up to LOCKOUT_MAX_SEC), so a PC on a shared LAN
         cannot keep the PIN coming up on this screen during a set."""
         now = time.monotonic()
-        count, until, level = self._failures.get(ip, (0, 0.0, 0))
+        self._prune_failures(now)
+        count, until, level, last = self._failures.get(ip, (0, 0.0, 0, 0.0))
         if count >= pr.PIN_ATTEMPTS:                              # the lockout is over
             count = 0
             if now - until > pr.LOCKOUT_MAX_SEC:
                 level = 0                                         # quiet for long enough: start over
+        elif now - last > pr.FAILURE_FORGET_SEC:
+            count = 0                                             # one or two old slips are forgotten
         count += 1
         if count >= pr.PIN_ATTEMPTS:
             until = now + min(pr.LOCKOUT_MAX_SEC, pr.LOCKOUT_SEC * 2 ** level)
             level += 1
             logger.warning("partner pairing from %s locked out for %.0f s", ip, until - now)
-        self._failures[ip] = (count, until, level)
+        self._failures[ip] = (count, until, level, now)
+
+    def _prune_failures(self, now: float):
+        """Forget addresses with nothing left to remember (no lockout running, the lockout length
+        back to its first step, any slips expired), and keep at most MAX_FAILURE_RECORDS: a LAN
+        full of addresses cannot make this grow without bound."""
+        quiet = max(pr.FAILURE_FORGET_SEC, pr.LOCKOUT_MAX_SEC)
+        for ip in [ip for ip, (_c, until, _l, last) in self._failures.items() if now - max(until, last) > quiet]:
+            del self._failures[ip]
+        extra = len(self._failures) - (pr.MAX_FAILURE_RECORDS - 1)   # room for the one about to be noted
+        if extra > 0:
+            oldest = sorted(self._failures, key=lambda ip: max(self._failures[ip][1], self._failures[ip][3]))
+            for ip in oldest[:extra]:
+                del self._failures[ip]
 
     def _handle_incoming(self, sock: socket.socket, ip: str):
         owns = False
