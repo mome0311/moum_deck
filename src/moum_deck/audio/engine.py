@@ -491,24 +491,33 @@ def mix_cue_into_main(master: np.ndarray, cue: np.ndarray, bus, mute_master: boo
         extra = cue - master * np.float32(bus.mix * bus.volume)
     # mute_master: this PC sends its master to a partner and keeps its own speakers quiet - only
     # the pre-listen (the cued part) is heard here, never the master itself
-    out = extra.copy() if mute_master else master + extra
-    soft_clip(out)
+    if mute_master:
+        out = extra.copy()
+        soft_clip(out)
+    else:
+        out = master + extra
+        # the knee follows the master: a master sample the limiter already brought under its
+        # ceiling passes unchanged when no cue lifts it, so it is never softened a second time
+        soft_clip(out, np.clip(np.abs(master), SOFT_CLIP_KNEE, LIMITER_CEILING))
     return out
 
 
 SOFT_CLIP_KNEE = 0.9   # below this a sample passes unchanged; above it bends smoothly towards 1.0
 
 
-def soft_clip(block: np.ndarray, knee: float = SOFT_CLIP_KNEE) -> np.ndarray:
-    """Keep `block` inside (-1, 1) in place, sample by sample: unchanged up to `knee`, then a
+def soft_clip(block: np.ndarray, knee=SOFT_CLIP_KNEE) -> np.ndarray:
+    """Keep `block` inside [-1, 1] in place, sample by sample: unchanged up to `knee`, then a
     tanh curve that meets the straight line with the same slope and never goes past 1.0. The same
     curve every block - switching a whole-block tanh on and off at a peak of 1.0 made a level
-    step of about 2 dB between neighbouring blocks (heard as clicks or pumping)."""
+    step of about 2 dB between neighbouring blocks (heard as clicks or pumping). `knee` is a
+    number or an array shaped like `block` (a knee per sample, each below 1.0)."""
     mag = np.abs(block)
-    over = mag > knee
+    knees = np.broadcast_to(np.asarray(knee, dtype=block.dtype), block.shape)
+    over = mag > knees
     if over.any():
-        room = 1.0 - knee
-        bent = knee + room * np.tanh((mag[over] - knee) / room)
+        k = knees[over]
+        room = 1.0 - k
+        bent = k + room * np.tanh((mag[over] - k) / room)
         block[over] = np.copysign(bent, block[over]).astype(block.dtype, copy=False)
     return block
 

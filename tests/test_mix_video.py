@@ -1533,5 +1533,18 @@ def test_audio_callback_errors_are_said_in_the_status_bar(qtbot, monkeypatch):
         engine.callback_errors += 1
         w._check_audio_errors()
         assert "1 blocks" in w.statusBar().currentMessage()
+        engine.callback_errors += 2
+        w._check_audio_errors()                                            # its own note: brought up to date
+        assert "2 blocks" in w.statusBar().currentMessage()
+        w.statusBar().showMessage("Loaded 12 tracks")                     # another message is up
+        engine.callback_errors += 4
+        w._check_audio_errors()
+        assert w.statusBar().currentMessage() == "Loaded 12 tracks"        # not written over
+        engine.callback_errors += 1
+        w._check_audio_errors()
+        assert w.statusBar().currentMessage() == "Loaded 12 tracks"
+        w.statusBar().clearMessage()
+        w._check_audio_errors()                                            # the bar is free: the waiting count is said
+        assert "5 blocks" in w.statusBar().currentMessage()
     finally:
         _close(w)

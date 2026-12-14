@@ -196,3 +196,18 @@ def test_cue_into_main_keeps_quiet_material_level_across_a_loud_block():
     l = eng.mix_cue_into_main(master, loud_cue, None)
     assert np.allclose(q[:4], 0.8) and np.allclose(l[:4], 0.8)          # the rest of the block is untouched
     assert 0.9 < l[4, 0] < 1.0
+
+
+def test_a_limited_master_is_not_softened_again_when_the_cue_adds_nothing():
+    import numpy as np
+    from moum_deck.audio.dsp import LIMITER_CEILING
+    t = np.linspace(0, 1, 512, dtype=np.float32)
+    master = np.stack([np.sin(40 * t), -np.sin(40 * t)], axis=1).astype(np.float32) * np.float32(0.975)
+    silent_cue = np.zeros_like(master)
+    out = eng.mix_cue_into_main(master, silent_cue, None)
+    assert np.array_equal(out, master)                                   # peaks at 0.975 pass untouched
+    lifted = eng.mix_cue_into_main(master, master * np.float32(0.05), None)
+    assert np.all(np.abs(lifted) <= 1.0)
+    big = np.abs(master) >= LIMITER_CEILING * 0.99
+    assert np.all(np.abs(lifted)[big] >= np.abs(master)[big])           # the cue still adds, gently
+    assert np.max(np.abs(np.diff(lifted[:, 0]))) < 0.2                    # no jump anywhere

@@ -140,7 +140,7 @@ RIGHT_COLUMN = ["2", "4"]  # B, D
 UI_REFRESH_MS = 100   # labels, buttons, pads, library markers (~10 Hz is plenty for text)
 MOTION_REFRESH_MS = 16  # waveforms, jog platters, meters (~60 fps)
 CLOCK_REFRESH_MS = 1000
-AUDIO_ERROR_MESSAGE_MS = 3000   # an audio error's status bar note: kept up while errors keep coming (1 s check)
+AUDIO_ERROR_MESSAGE_MS = 5000   # an audio error's status bar note (checked once a second)
 SAVED_POLL_MS = 250   # audio-only recording on a slow disk: how often to look whether its file is closed
 MIX_VIDEO_AUDIO_WAIT_SEC = 120.0  # how long the video worker waits for the WAV to be written (close joins 180 s)
 
@@ -291,6 +291,7 @@ class MainWindow(QMainWindow):
         self._motion_timer.start(MOTION_REFRESH_MS)
 
         self._audio_errors_seen = 0          # audio callback errors already said in the status bar
+        self._audio_error_note = ""          # the text of that note while it may still be up
         self._clock_timer = QTimer(self)
         self._clock_timer.timeout.connect(self._refresh_clock)
         self._clock_timer.start(CLOCK_REFRESH_MS)
@@ -848,17 +849,22 @@ class MainWindow(QMainWindow):
 
     def _check_audio_errors(self):
         """Once a second: blocks the audio callback had to replace with silence (an error while
-        rendering) are said in the status bar, so a silent master is never a mystery. Said
-        again every second while they keep coming; the details are in the log."""
+        rendering) are said in the status bar, so a silent master is never a mystery. Another
+        message on the bar is never written over: the count waits and is said once the bar is
+        free (or still shows this note). The details are in the log."""
         engine = self.audio_engine
         count = engine.callback_errors
         seen = self._audio_errors_seen
-        self._audio_errors_seen = count
         if count <= seen:
             return
-        self.statusBar().showMessage(
-            tr("Audio error: {n} blocks played as silence ({msg}). Details are in the log.",
-               n=count - seen, msg=engine.last_callback_error or "?"), AUDIO_ERROR_MESSAGE_MS)
+        bar = self.statusBar()
+        if bar.currentMessage() not in ("", self._audio_error_note):
+            return                                       # someone else's message: say it later
+        self._audio_errors_seen = count
+        self._audio_error_note = tr(
+            "Audio error: {n} blocks played as silence ({msg}). Details are in the log.",
+            n=count - seen, msg=engine.last_callback_error or "?")
+        bar.showMessage(self._audio_error_note, AUDIO_ERROR_MESSAGE_MS)
 
     def _prompt_scan_folder(self):
         folder = QFileDialog.getExistingDirectory(self, tr("Select a folder to scan"))
