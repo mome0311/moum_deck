@@ -16,6 +16,10 @@ from .paths import local_library_db_path, track_file_path, usb_store_db_path
 
 logger = logging.getLogger(__name__)
 
+# a locked-at-start-up library is tried again from the GUI thread (MainWindow, every 10 s): one
+# attempt gives up after this long instead of the usual busy wait, so the window never stalls
+REOPEN_TIMEOUT_MS = 50
+
 
 @dataclass
 class ResolvedTrack:
@@ -122,12 +126,12 @@ class LibraryManager:
 
     def reopen_local_if_free(self) -> bool:
         """While waiting_for_local(): try the real local library again; True when it is open now
-        (the stand-in is closed - callers refresh what they show). A still-locked file costs one
-        busy timeout at most, so call this from a slow timer."""
+        (the stand-in is closed - callers refresh what they show). Runs on the GUI thread, so a
+        still-locked file is given up on after REOPEN_TIMEOUT_MS instead of the usual busy wait."""
         if not self.waiting_for_local():
             return False
         try:
-            real = LibraryStore(local_library_db_path(), wal=True)
+            real = LibraryStore(local_library_db_path(), wal=True, open_timeout_ms=REOPEN_TIMEOUT_MS)
         except (sqlite3.Error, OSError) as exc:
             logger.info("local library still not available: %s", exc)
             return False

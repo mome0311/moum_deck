@@ -503,3 +503,29 @@ def test_main_window_switches_to_the_library_once_it_is_free(qtbot, tmp_path, mo
         assert "changes are saved again" in w.statusBar().currentMessage()
     finally:
         _close_window(w)
+
+
+def test_the_retry_gives_up_at_once_while_the_library_is_locked(tmp_path, monkeypatch):
+    """The retry runs on the GUI thread every 10 s: a still-locked file must not hold the window
+    for the usual busy wait (5 s), and the library opened by the retry waits as usual again."""
+    import time
+    from moum_deck.library import db as dbmod
+    db = paths.local_library_db_path()
+    LibraryStore(db).close()                              # rollback journal: a writer locks readers out
+    monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_MS", 200)    # a quick start-up for the test
+    blocker = _lock(db)
+    try:
+        m = LibraryManager()
+        assert m.waiting_for_local()
+        monkeypatch.setattr(dbmod, "BUSY_TIMEOUT_MS", 5000)   # the real busy wait from here on
+        started = time.monotonic()
+        assert m.reopen_local_if_free() is False
+        assert time.monotonic() - started < 1.0
+        assert m.waiting_for_local()
+    finally:
+        blocker.rollback()
+        blocker.close()
+    assert m.reopen_local_if_free() is True
+    real = m.stores["local"][0]
+    assert real._conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+    m.close_all()

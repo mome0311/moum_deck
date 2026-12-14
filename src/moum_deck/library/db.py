@@ -322,13 +322,16 @@ def open_store(db_path: Path, allow_recreate: bool = True, wal: bool = False) ->
 
 
 class LibraryStore:
-    def __init__(self, db_path: Path | str, wal: bool = False):
+    def __init__(self, db_path: Path | str, wal: bool = False, open_timeout_ms: int | None = None):
         """`wal`: put the file in WAL journal mode (readers and one writer no longer block
         each other - moum player reads the same local library). Only for the local library
         on a local disk: a USB drive's store (FAT/exFAT, carried to other machines) and a
         database on a network share keep the rollback journal. When WAL cannot be turned on
         (read-only file / medium, another process holding the file) the store simply keeps
-        the mode the file has (`self.wal` tells which)."""
+        the mode the file has (`self.wal` tells which).
+        `open_timeout_ms`: how long opening waits for a file locked by another process (default
+        BUSY_TIMEOUT_MS) - a quick retry from the GUI thread gives up at once instead of
+        freezing the window; once open, the store waits the usual BUSY_TIMEOUT_MS."""
         # ":memory:" = a throw-away store (used when the real file can't be opened at all)
         self.in_memory = str(db_path) == ":memory:"
         self.db_path = Path(str(db_path))
@@ -338,14 +341,17 @@ class LibraryStore:
         self._data_version: int | None = None
         if not self.in_memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        wait_ms = BUSY_TIMEOUT_MS if open_timeout_ms is None else max(0, int(open_timeout_ms))
         self._conn = sqlite3.connect(":memory:" if self.in_memory else str(self.db_path),
-                                     check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000)
+                                     check_same_thread=False, timeout=wait_ms / 1000)
         try:
             self._init_schema()
             # after the schema step: a locked / damaged file has failed by now exactly as
             # before (no extra wait for the journal-mode switch on the way to the fallback)
             if wal and not self.in_memory:
                 self._enable_wal()
+            if wait_ms != BUSY_TIMEOUT_MS:
+                self._conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
         except BaseException:
             self._conn.close()
             raise
