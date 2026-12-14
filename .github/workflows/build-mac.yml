@@ -1,8 +1,10 @@
 # Builds the macOS app (Intel and Apple Silicon) with packaging/macos/build_mac.sh.
 #
-# - push of a version tag (v1.2.3): builds both dmgs and attaches them to a release of the
-#   same tag in THIS (private) repository. The Windows packaging tool picks them up from
-#   there and publishes them together with Setup.exe in the public repository.
+# - push of a version tag (v1.2.3): builds both dmgs and attaches them to the release of the
+#   same tag in this repository. This repository is public and is also where the app looks
+#   for updates (updater.UPDATE_REPO), so a release made here is created as a DRAFT: the app
+#   never sees a draft. Add the Windows installer and publish the release by hand. A release
+#   that is already there (draft or published) just gets the dmgs added.
 # - push to the mac branch touching the packaging, or a manual run: test build only
 #   (dmgs kept as workflow artifacts for 7 days, nothing released).
 name: build-mac
@@ -104,14 +106,16 @@ jobs:
           path: dmg
           merge-multiple: true
 
-      - name: Attach the dmgs to the release of this tag
+      - name: Attach the dmgs to the release of this tag (created as a draft)
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           ls -l dmg
+          # never publish from here: the app's update check reads this repository's latest
+          # published release, and this one has no Windows installer or release notes yet
           if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME (mac builds)" \
-              --notes "macOS builds for the Windows packaging tool. Not the public release."
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" \
+              --notes "Draft with the macOS builds. Add the Windows installer and the release notes, then publish."
           fi
           gh release upload "$GITHUB_REF_NAME" dmg/*.dmg --clobber
