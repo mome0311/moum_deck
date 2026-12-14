@@ -13,6 +13,7 @@ audio glitches during a live set are not.
 """
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 from pathlib import Path
@@ -22,12 +23,27 @@ import soundfile as sf
 
 QUEUE_MAXSIZE = 400  # generous headroom (several seconds at typical block sizes)
 TAP_SECONDS = 6      # how far back the picture may look (the mix video's wobbling line)
+STOP_WAIT_SEC = 5.0  # how long stop() waits for the writer to flush and close the file
+
+logger = logging.getLogger(__name__)
+
+
+class _Job:
+    """One recording: its own file, queue and stop flag. The writer thread of a recording only
+    ever touches its own job, so a writer that is still flushing a slow disk after stop() can
+    never write into (or close) the next recording's file."""
+
+    def __init__(self, file: sf.SoundFile):
+        self.file = file
+        self.path = Path(file.name)
+        self.queue: "queue.Queue[np.ndarray | None]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
+        self.stopping = threading.Event()
+        self.closed = threading.Event()
 
 
 class Recorder:
     def __init__(self):
-        self._file: sf.SoundFile | None = None
-        self._queue: "queue.Queue[np.ndarray | None]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
+        self._job: _Job | None = None
         self._thread: threading.Thread | None = None
         self._recording = False
         self._dropped_blocks = 0
@@ -56,29 +72,25 @@ class Recorder:
     def start(self, path: Path, samplerate: int, channels: int = 2):
         if self._recording:
             self.stop()
-        self._file = sf.SoundFile(str(path), mode="w", samplerate=samplerate,
-                                   channels=channels, subtype="PCM_16")
-        # a block the audio thread pushed while the previous recording was stopping can sit
-        # in the queue behind the stop marker: it belongs to that recording, not to this one
-        try:
-            while True:
-                self._queue.get_nowait()
-        except queue.Empty:
-            pass
+        job = _Job(sf.SoundFile(str(path), mode="w", samplerate=samplerate,
+                                channels=channels, subtype="PCM_16"))
         self._samplerate = samplerate
         self._frames_written = 0
         self._dropped_blocks = 0
         self._write_error = None
         self._tap = None
         self._pushed_frames = 0
+        self._job = job                          # a fresh queue: nothing of an earlier recording is in it
         self._recording = True
-        self._thread = threading.Thread(target=self._writer_loop, daemon=True, name="recorder-writer")
+        self._thread = threading.Thread(target=self._writer_loop, args=(job,), daemon=True,
+                                        name="recorder-writer")
         self._thread.start()
 
     def push(self, block: np.ndarray):
         """Non-blocking; safe to call from the realtime audio callback every tick,
         recording or not (it is a no-op when not recording)."""
-        if not self._recording:
+        job = self._job
+        if not self._recording or job is None:
             return
         tap = self._tap
         if tap is not None:                              # a few microseconds: one mean over a small block
@@ -91,7 +103,7 @@ class Recorder:
                 tap[:n - first] = mono[first:]
         self._pushed_frames += block.shape[0]
         try:
-            self._queue.put_nowait(block.copy())
+            job.queue.put_nowait(block.copy())
         except queue.Full:
             self._dropped_blocks += 1
 
@@ -112,29 +124,50 @@ class Recorder:
             return None
         return tap[np.arange(end - n, end) % size].copy()
 
-    def _writer_loop(self):
-        while True:
-            block = self._queue.get()
-            if block is None:
-                break
+    def _writer_loop(self, job: _Job):
+        """Drains `job`'s queue into its file until stop() asks it to finish, then writes what is
+        left and closes the file itself - the file is only ever touched by this thread."""
+        try:
+            while True:
+                try:
+                    block = job.queue.get(timeout=0.1)
+                except queue.Empty:
+                    if job.stopping.is_set():
+                        break
+                    continue
+                if block is None:
+                    break
+                try:
+                    # PCM_16 wraps around instead of saturating: a master level above 1.0
+                    # (limiter off) would come out as loud noise. Clip on the writer thread.
+                    job.file.write(np.clip(np.nan_to_num(block), -1.0, 1.0))
+                    if self._job is job:
+                        self._frames_written += block.shape[0]
+                except Exception as exc:  # noqa: BLE001 - surfaced via write_error, never raised
+                    if self._job is job:
+                        self._write_error = str(exc)
+        finally:
             try:
-                # PCM_16 wraps around instead of saturating: a master level above 1.0
-                # (limiter off) would come out as loud noise. Clip on the writer thread.
-                self._file.write(np.clip(np.nan_to_num(block), -1.0, 1.0))
-                self._frames_written += block.shape[0]
-            except Exception as exc:  # noqa: BLE001 - surfaced via write_error, never raised
-                self._write_error = str(exc)
+                job.file.close()
+            except Exception as exc:  # noqa: BLE001
+                if self._job is job:
+                    self._write_error = str(exc)
+            job.closed.set()
 
     def stop(self) -> Path | None:
         if not self._recording:
             return None
         self._recording = False
         self._tap = None
-        self._queue.put(None)
-        if self._thread:
-            self._thread.join(timeout=5.0)
-        path = Path(self._file.name) if self._file else None
-        if self._file:
-            self._file.close()
-            self._file = None
-        return path
+        job = self._job
+        if job is None:
+            return None
+        job.stopping.set()
+        try:
+            job.queue.put_nowait(None)               # never block the GUI thread on a full queue
+        except queue.Full:
+            pass                                     # the writer sees `stopping` once the queue is drained
+        if not job.closed.wait(STOP_WAIT_SEC):
+            # a very slow disk: the writer keeps going and closes the file when it is done
+            logger.warning("recording to %s is still being written after %.0f s", job.path, STOP_WAIT_SEC)
+        return job.path

@@ -72,9 +72,59 @@ def setup_logging() -> "logging.Handler | None":
     return file_handler
 
 
+CRASH_LOG_NAME = "crash.log"
+_crash_log_file = None   # kept open for faulthandler, which writes to it from a dying process
+
+
+def install_crash_logging(folder=None) -> None:
+    """Send exceptions nobody caught to the log file, not only to a console the user never
+    sees: on the GUI thread (sys.excepthook) and on worker threads (threading.excepthook).
+    Hard crashes inside C code (PortAudio, Qt, hidapi) cannot be caught at all, so
+    faulthandler writes the Python stack of every thread to <app data>/logs/crash.log
+    instead. Called more than once, it changes nothing."""
+    import threading
+    log = logging.getLogger("moum_deck.crash")
+
+    if not getattr(sys.excepthook, "_moum_crash_hook", False):
+        previous = sys.excepthook
+
+        def excepthook(exc_type, exc, tb):
+            if not issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+                log.critical("uncaught exception", exc_info=(exc_type, exc, tb))
+            previous(exc_type, exc, tb)
+        excepthook._moum_crash_hook = True
+        sys.excepthook = excepthook
+
+    if not getattr(threading.excepthook, "_moum_crash_hook", False):
+        previous_thread = threading.excepthook
+
+        def thread_excepthook(args):
+            if not issubclass(args.exc_type, SystemExit):
+                name = args.thread.name if args.thread is not None else "?"
+                log.critical("uncaught exception in thread %s", name,
+                             exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+            previous_thread(args)
+        thread_excepthook._moum_crash_hook = True
+        threading.excepthook = thread_excepthook
+
+    global _crash_log_file
+    if _crash_log_file is None:
+        try:
+            import faulthandler
+            if folder is None:
+                from .library.paths import app_data_dir
+                folder = app_data_dir() / "logs"
+            os.makedirs(folder, exist_ok=True)
+            _crash_log_file = open(os.path.join(folder, CRASH_LOG_NAME), "a", encoding="utf-8")
+            faulthandler.enable(file=_crash_log_file, all_threads=True)
+        except Exception:  # noqa: BLE001 - no crash log must never stop the start
+            log.warning("crash log could not be opened", exc_info=True)
+
+
 def main() -> int:
     sys.setswitchinterval(GIL_SWITCH_INTERVAL_SEC)
     setup_logging()
+    install_crash_logging()
 
     from PySide6.QtWidgets import QApplication
 
