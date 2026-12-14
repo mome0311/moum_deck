@@ -156,24 +156,108 @@ def test_cancel_takes_effect_while_the_scan_waits_for_a_lock(tmp_path, monkeypat
     store.close()
 
 
-def test_main_window_says_which_files_were_left_for_the_next_scan(qtbot, monkeypatch, tmp_path):
+@pytest.fixture
+def window(qtbot, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
-    from moum_deck.library.scanner import ScanResult
     from moum_deck.ui.main_window import MainWindow
 
     warned = []
     monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: warned.append(a[2]))
     w = MainWindow()
     qtbot.addWidget(w)
+    w._startup_done = True
+    w.warned = warned
     try:
-        w._startup_done = True
-        w._job_kind = "scan"
-        w._on_job_finished("scan", ScanResult(added_or_updated=[tmp_path / "a.wav"],
-                                              deferred=[tmp_path / "b.wav", tmp_path / "c.wav"]))
-        assert any("2 file(s) were left for the next scan" in t for t in warned)
+        yield w
     finally:
         w.close()
         w.controller_manager.stop()
         w.usb_watcher.stop()
         w.audio_engine.close()
         w.library.close_all()
+
+
+def _finish_deferred_scan(w, folder, source_id, tmp_path):
+    from moum_deck.library.scanner import ScanResult
+
+    w._job_kind = "scan"
+    w._job_scan_folder = folder
+    w._job_source_id = source_id
+    w._on_job_finished("scan", ScanResult(added_or_updated=[tmp_path / "a.wav"],
+                                          deferred=[tmp_path / "b.wav", tmp_path / "c.wav"]))
+
+
+def test_the_warning_names_the_folder_and_where_to_scan_it_again(window, tmp_path):
+    folder = str(tmp_path / "My Music")
+    source_id = 41
+    window._own_source_ids.add(source_id)                    # a folder the user added here
+    _finish_deferred_scan(window, folder, source_id, tmp_path)
+    assert len(window.warned) == 1
+    text = window.warned[0]
+    assert folder in text and "2 file(s)" in text
+    assert "Settings > Library" in text and "Rescan" in text
+    assert "left for later" in window.statusBar().currentMessage()   # not "Scan finished"
+    assert not window._deferred_scan_due and source_id not in window._deferred_scan_retried
+
+
+def test_a_folder_another_app_added_is_scanned_again_once_by_itself(window, monkeypatch, qtbot, tmp_path):
+    from moum_deck.library import sources as library_sources
+    from moum_deck.ui import main_window as mw
+
+    monkeypatch.setattr(mw, "DEFERRED_SCAN_RETRY_DELAY_MS", 0)
+    store = window.library.stores["local"][0]
+    folder = str(tmp_path / "Player Folder")
+    source_id = library_sources.record_folder(store, folder)  # registered by moum player, not by us
+    window._own_source_ids.discard(source_id)
+    scans = []
+    monkeypatch.setattr(window, "_on_scan_folder",
+                        lambda f, source_id=None: scans.append((f, source_id)) or True)
+
+    _finish_deferred_scan(window, folder, source_id, tmp_path)
+    assert window.warned == []                               # no dialog: it is tried again by itself
+    assert folder in window.statusBar().currentMessage()
+    qtbot.waitUntil(lambda: bool(scans), timeout=3000)
+    assert scans == [(folder, source_id)]
+
+    _finish_deferred_scan(window, folder, source_id, tmp_path)   # the retry is cut short too
+    qtbot.wait(100)
+    assert scans == [(folder, source_id)]                    # only once
+    assert len(window.warned) == 1 and folder in window.warned[0] and "Rescan" in window.warned[0]
+
+
+def test_the_retry_waits_for_an_idle_window_and_skips_a_removed_folder(window, monkeypatch, qtbot, tmp_path):
+    from moum_deck.library import sources as library_sources
+    from moum_deck.ui import main_window as mw
+
+    monkeypatch.setattr(mw, "DEFERRED_SCAN_RETRY_DELAY_MS", 0)
+    store = window.library.stores["local"][0]
+    kept, removed = str(tmp_path / "Kept"), str(tmp_path / "Removed")
+    kept_id = library_sources.record_folder(store, kept)
+    removed_id = library_sources.record_folder(store, removed)
+    scans = []
+    monkeypatch.setattr(window, "_on_scan_folder",
+                        lambda f, source_id=None: scans.append((f, source_id)) or True)
+
+    _finish_deferred_scan(window, removed, removed_id, tmp_path)
+    store.delete_source_row(removed_id)                      # the user removed it meanwhile
+    _finish_deferred_scan(window, kept, kept_id, tmp_path)
+    window._job_kind = "analyze"                             # another task is running
+    qtbot.wait(100)
+    assert scans == []
+    window._job_kind = None
+    window._idle_source_check()                              # the next idle tick
+    window._idle_source_check()
+    assert scans == [(kept, kept_id)]
+    assert not window._deferred_scan_due
+
+
+def test_a_scan_that_finishes_gets_the_retry_back(window, tmp_path):
+    from moum_deck.library.scanner import ScanResult
+
+    window._deferred_scan_retried.add(7)
+    window._job_kind = "scan"
+    window._job_scan_folder = str(tmp_path)
+    window._job_source_id = 7
+    window._on_job_finished("scan", ScanResult(added_or_updated=[tmp_path / "a.wav"]))
+    assert 7 not in window._deferred_scan_retried
+    assert window.warned == []

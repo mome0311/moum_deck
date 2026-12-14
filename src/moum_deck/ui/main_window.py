@@ -132,6 +132,8 @@ class _BackgroundEventRelay(QObject):
 
 # A re-read request that could not be read (file still being written) is tried again after this.
 RESCAN_RETRY_DELAY_MS = 45_000
+# a folder another app registered whose scan was cut short by a long lock: tried again once, later
+DEFERRED_SCAN_RETRY_DELAY_MS = 60_000
 
 DECK_IDS = ["1", "2", "3", "4"]
 DECK_PAIRS = {"slot1": ("1", "2"), "slot2": ("3", "4")}
@@ -177,6 +179,10 @@ class MainWindow(QMainWindow):
         # folders another app (moum player) registers in library_sources are scanned once, by us
         # (D6): sources recorded until now count as known; ids we record ourselves are skipped
         self._own_source_ids: set[int] = set()
+        self._job_scan_folder: str | None = None  # the folder the running scan reads
+        # another app's folders whose scan a long lock cut short: the one automatic retry is used
+        self._deferred_scan_retried: set[int] = set()
+        self._deferred_scan_due: list[tuple[str, int]] = []   # retries waiting for an idle window
         self._source_check_due = True            # also look once after start-up (registered while we were closed)
         # files whose tags another app rewrote (rescan_requests, R2): also once after start-up
         self._rescan_check_due = True
@@ -2206,7 +2212,9 @@ class MainWindow(QMainWindow):
     def _on_job_finished(self, kind: str, result):
         self._job_refresh_timer.stop()
         self._job_kind = None
+        scan_folder, scan_source = self._job_scan_folder, self._job_source_id
         self._job_source_id = None
+        self._job_scan_folder = None
         self._source_check_due = True      # a folder registered by another app meanwhile: scanned when idle
         self.library_widget.hide_progress()
         self._refresh_library_view_keep_scroll()
@@ -2222,14 +2230,14 @@ class MainWindow(QMainWindow):
             if result.failed:
                 names = "\n".join(p.name for p, _ in result.failed[:10])
                 self._warn(tr("Scan"), tr("Some files could not be read:\n{names}", names=names))
-            if result.deferred:
-                self._warn(tr("Scan"), tr(
-                    "Another app (such as moum player) kept the library busy for too long, so {n} file(s) "
-                    "were left for the next scan. Scan again once that app has finished.",
-                    n=len(result.deferred)))
             n = len(result.added_or_updated)
-            self.statusBar().showMessage(
-                tr("Scan cancelled: {n} added/updated", n=n) if cancelled else tr("Scan finished: {n} added/updated", n=n), 6000)
+            if result.deferred and not cancelled:
+                self._on_scan_deferred(scan_folder, scan_source, n, len(result.deferred))
+            else:
+                if not cancelled and scan_source is not None:
+                    self._deferred_scan_retried.discard(scan_source)   # done: a later lock gets a retry again
+                self.statusBar().showMessage(
+                    tr("Scan cancelled: {n} added/updated", n=n) if cancelled else tr("Scan finished: {n} added/updated", n=n), 6000)
         elif kind in ("retag", "rescan"):
             n = result.updated
             self.statusBar().showMessage(
@@ -2291,6 +2299,8 @@ class MainWindow(QMainWindow):
         running, or the window was busy) runs once the window is idle."""
         if self._rescan_check_due and self._library_idle():
             self._start_requested_rescans()
+        if self._deferred_scan_due and self._library_idle():
+            self._start_deferred_scans()
         if self._source_check_due and self._library_idle():
             self._check_external_sources()
 
@@ -2333,6 +2343,57 @@ class MainWindow(QMainWindow):
         self._rescan_check_due = True
         if self._library_idle():
             self._start_requested_rescans()      # else: the next idle tick picks it up
+
+    def _on_scan_deferred(self, folder: str | None, source_id: int | None, n: int, left: int):
+        """A scan stopped part way because another app kept the library locked too long. A folder
+        that app registered is tried again once, after a while (nothing else would scan it again:
+        the source check has moved past it); otherwise - or when the retry is cut short too - the
+        user is told which folder and where to scan it again."""
+        folder = folder or ""
+        external = source_id is not None and source_id not in self._own_source_ids
+        if folder and external and source_id not in self._deferred_scan_retried:
+            self._deferred_scan_retried.add(source_id)
+            logger.info("scan of %s (source %s) left %d file(s) for later: trying again in %d s",
+                        folder, source_id, left, DEFERRED_SCAN_RETRY_DELAY_MS // 1000)
+            QTimer.singleShot(DEFERRED_SCAN_RETRY_DELAY_MS, self,
+                              lambda: self._on_deferred_scan_retry(folder, source_id))
+            self.statusBar().showMessage(tr(
+                "Scan stopped part way ({k} file(s) left) because another app is using the library; "
+                "moum deck tries again shortly: {path}", k=left, path=folder), 15000)
+            return
+        self.statusBar().showMessage(
+            tr("Scan stopped part way: {n} added/updated, {k} left for later", n=n, k=left), 10000)
+        self._warn(tr("Scan"), tr(
+            "Another app (such as moum player) kept the library busy for too long, so {n} file(s) in "
+            "this folder were not read:\n{path}\n\nOnce that app has finished, open Settings > Library "
+            "and press Rescan for this folder.", n=left, path=folder))
+
+    def _on_deferred_scan_retry(self, folder: str, source_id: int):
+        self._deferred_scan_due.append((folder, source_id))
+        self._start_deferred_scans()             # else: the next idle tick picks it up
+
+    def _start_deferred_scans(self):
+        """The one automatic retry of a folder another app registered whose scan was cut short
+        (only while the window is idle, and only if the folder is still a source)."""
+        if not self._deferred_scan_due or not self._library_idle():
+            return
+        store = self.library.stores["local"][0]
+        if store.in_memory or store.closed:
+            return                               # still due: the real library is not open
+        folder, source_id = self._deferred_scan_due[0]
+        try:
+            still_a_source = any(r["id"] == source_id for r in store.list_source_rows())
+        except Exception:  # noqa: BLE001 - a background check must never take the window down
+            logger.exception("could not read the library sources")
+            return
+        if not still_a_source:
+            self._deferred_scan_due.pop(0)
+            logger.info("not scanning %s again: its source was removed", folder)
+            return
+        if self._on_scan_folder(folder, source_id=source_id):
+            self._deferred_scan_due.pop(0)
+            logger.info("scanning %s (source %s) again after a long lock", folder, source_id)
+            self.statusBar().showMessage(tr("Scanning a folder again: {path}", path=folder), 6000)
 
     def _check_external_sources(self):
         """Scan the next folder another app (moum player) added to library_sources - only that
@@ -2381,6 +2442,7 @@ class MainWindow(QMainWindow):
             source_id = library_sources.record_folder(store, folder)     # remembered: Settings > Library
             self._own_source_ids.add(source_id)
         self._job_source_id = source_id
+        self._job_scan_folder = folder
         self._sync_settings_sources()
         self._push_job_state(tr("Scanning  counting files..."), 0, 0)
 
