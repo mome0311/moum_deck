@@ -6,7 +6,7 @@ started from Finder does not see /opt/homebrew/bin on its PATH).
 
 Installing is always the user's explicit click. Windows: the "essentials" build published by
 gyan.dev (the build ffmpeg.org's download page links to; it includes libx264 and AAC) is downloaded
-over HTTPS, checked against the SHA-256 published next to it, and only ffmpeg.exe is unpacked.
+over HTTPS (redirects included: never via plain HTTP), checked against the SHA-256 published next to it, and only ffmpeg.exe is unpacked.
 macOS: `brew install ffmpeg` when Homebrew is present. Nothing is bundled or redistributed."""
 from __future__ import annotations
 
@@ -75,12 +75,29 @@ def parse_sha256(text: str) -> str:
     raise InstallError("the published checksum could not be read")
 
 
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to another https:// address. urllib follows https -> http on its
+    own; on that leg both the zip and its .sha256 could be swapped on the way, and the checksum
+    would then vouch for the swapped file."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not str(newurl).lower().startswith("https://"):
+            raise InstallError("refusing a redirect away from HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_HttpsOnlyRedirects)
+
+
 def _download(url: str, dest: Path, progress: Callable[[int, int], None] | None):
     if not url.startswith("https://"):
         raise InstallError("refusing a non-HTTPS download")
     request = urllib.request.Request(url, headers={"User-Agent": "moum-deck"})
     try:
-        with urllib.request.urlopen(request, timeout=30) as resp, open(dest, "wb") as out:
+        with _opener().open(request, timeout=30) as resp, open(dest, "wb") as out:
+            if not str(resp.geturl()).lower().startswith("https://"):
+                raise InstallError("refusing a download that did not stay on HTTPS")
             total = int(resp.headers.get("Content-Length") or 0)
             done = 0
             while True:

@@ -1,6 +1,7 @@
 """Partner PC (stage 2, P1): the wire protocol, the pairing, the state messages, and two services
 talking over the loopback interface (discovery packets are sent straight to each other's port)."""
 import json
+import os
 import random
 import socket
 import threading
@@ -268,6 +269,54 @@ def test_wrong_pin_is_refused_and_locks_the_address_out(pair):
     assert dial(b, a)                                                                # now the address is locked out
     assert wait_for(lambda: "error" in b.kinds())
     assert "need_pin" not in b.kinds()
+
+
+def _open_pin_prompt_and_leave(port: int) -> dict:
+    """What a stranger on the LAN can do with no PIN: say hello (so the PIN comes up on the
+    other screen), then hang up. Returns the first message the PC answered with."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=3)
+    try:
+        _private, pub = pr.dh_new()
+        s.sendall(pr.encode_line({"t": "hello", "v": pr.PROTOCOL_VERSION, "id": pr.new_id(), "name": "Stranger",
+                                  "pub": hex(pub)[2:], "nonce": os.urandom(16).hex(), "known": []}))
+        s.settimeout(3)
+        return json.loads(s.recv(4000).split(b"\n")[0])
+    finally:
+        s.close()
+
+
+def test_a_pc_that_keeps_opening_the_pin_prompt_is_locked_out(pair):
+    a, _b = pair
+    for _ in range(pr.PIN_ATTEMPTS):
+        assert _open_pin_prompt_and_leave(a.service.tcp_port)["t"] == "challenge"
+        assert wait_for(lambda: not a.service._busy)
+    assert a.kinds().count("show_pin") == pr.PIN_ATTEMPTS
+    errors = a.kinds().count("error")
+    answer = _open_pin_prompt_and_leave(a.service.tcp_port)                          # the next time: refused
+    assert answer["t"] == "fail" and answer["reason"] == "locked"
+    assert wait_for(lambda: not a.service._busy)
+    assert a.kinds().count("show_pin") == pr.PIN_ATTEMPTS                            # no PIN on screen
+    assert a.kinds().count("error") == errors                                        # and no message either
+
+
+def test_each_new_lockout_of_the_same_address_lasts_longer(monkeypatch):
+    svc = PartnerService(pr.new_id(), "PC", {}, lambda ev: None, discovery_port=0, broadcast=False)
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    lengths = []
+    for _ in range(6):
+        for _ in range(pr.PIN_ATTEMPTS):
+            svc._note_failure("10.0.0.9")
+        assert svc._locked_out("10.0.0.9") and not svc._locked_out("10.0.0.8")
+        until = svc._failures["10.0.0.9"][1]
+        lengths.append(until - clock[0])
+        clock[0] = until + 1                                                          # wait it out
+        assert not svc._locked_out("10.0.0.9")
+    assert lengths == [30, 60, 120, 240, 480, 600]                                    # doubling, capped
+    clock[0] += pr.LOCKOUT_MAX_SEC + 1                                                # quiet for a long while
+    for _ in range(pr.PIN_ATTEMPTS):
+        svc._note_failure("10.0.0.9")
+    assert svc._failures["10.0.0.9"][1] - clock[0] == pr.LOCKOUT_SEC                  # back to the first length
 
 
 def test_a_second_connection_while_one_is_live_is_turned_away(pair):

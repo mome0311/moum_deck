@@ -543,6 +543,68 @@ def test_http_downloads_are_refused(tmp_path):
         ffmpeg_setup._download("http://example.com/x.zip", tmp_path / "x", None)
 
 
+def test_a_redirect_to_plain_http_is_refused(tmp_path, monkeypatch):
+    """urllib follows https -> http redirects by itself; on that leg the zip and its checksum
+    could both be swapped. A real redirect chain on a local server: http -> http is refused at
+    the redirect, before anything is fetched from the new address."""
+    import http.server
+    import threading
+    import urllib.request
+    from moum_deck import ffmpeg_setup
+    for var in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.delenv(var, raising=False)
+    fetched = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            fetched.append(self.path)
+            if self.path == "/zip":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/swapped")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"swapped")
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/zip"
+        with pytest.raises(ffmpeg_setup.InstallError, match="redirect"):
+            ffmpeg_setup._opener().open(url, timeout=5)
+        assert fetched == ["/zip"]                                   # the new address was never asked
+    finally:
+        server.shutdown()
+    handler = ffmpeg_setup._HttpsOnlyRedirects()
+    req = urllib.request.Request("https://www.gyan.dev/ffmpeg/builds/x.zip")
+    assert handler.redirect_request(req, None, 302, "Found", {}, "https://github.com/x.zip") is not None
+    with pytest.raises(ffmpeg_setup.InstallError):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://github.com/x.zip")
+
+
+def test_a_download_that_ended_up_on_plain_http_is_refused(tmp_path, monkeypatch):
+    import io
+    from moum_deck import ffmpeg_setup
+
+    class Resp(io.BytesIO):
+        headers = {}
+
+        def geturl(self):
+            return "http://mirror.example/ffmpeg.zip"
+
+    class Opener:
+        def open(self, request, timeout):
+            return Resp(b"swapped")
+
+    monkeypatch.setattr(ffmpeg_setup, "_opener", lambda: Opener())
+    with pytest.raises(ffmpeg_setup.InstallError, match="HTTPS"):
+        ffmpeg_setup._download("https://www.gyan.dev/ffmpeg/builds/x.zip", tmp_path / "x", None)
+
+
 def test_dialog_offers_install_only_when_ffmpeg_is_missing(qtbot, monkeypatch):
     from moum_deck import ffmpeg_setup
     monkeypatch.setattr(encoder, "ffmpeg_path", lambda: None)

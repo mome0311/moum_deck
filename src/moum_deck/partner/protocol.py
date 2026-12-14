@@ -26,6 +26,7 @@ PIN_DIGITS = 6
 PIN_ATTEMPTS = 3
 PIN_VALID_SEC = 90
 LOCKOUT_SEC = 30                      # an address that failed a PIN is refused for this long
+LOCKOUT_MAX_SEC = 600                 # ...doubling each time it is locked out again, up to this
 
 # RFC 3526, group 14 (2048-bit MODP, a safe prime), generator 2
 _P_HEX = (

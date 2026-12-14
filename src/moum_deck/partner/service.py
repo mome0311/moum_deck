@@ -117,7 +117,7 @@ class PartnerService:
         self._peers: dict[str, dict] = {}
         self._busy = False                 # a handshake or a link is running
         self._link: _Link | None = None
-        self._failures: dict[str, tuple[int, float]] = {}      # ip -> (failed PINs, refused until)
+        self._failures: dict[str, tuple[int, float, int]] = {}  # ip -> (failed PINs, refused until, lockouts so far)
         self._pin_wait: dict | None = None                     # the initiator's wait for the typed PIN
         self._audio = audio                                    # partner.audio.PartnerAudio (None: no audio)
         self._peer_listen: tuple[str, int] | None = None       # where the partner wants our audio sent
@@ -385,15 +385,26 @@ class PartnerService:
                              name="partner-incoming").start()
 
     def _locked_out(self, ip: str) -> bool:
-        count, until = self._failures.get(ip, (0, 0.0))
+        count, until, _level = self._failures.get(ip, (0, 0.0, 0))
         return count >= pr.PIN_ATTEMPTS and time.monotonic() < until
 
     def _note_failure(self, ip: str):
-        count, until = self._failures.get(ip, (0, 0.0))
-        if time.monotonic() >= until and count >= pr.PIN_ATTEMPTS:
-            count = 0                                             # the lockout is over
+        """One failed pairing from `ip`: a wrong PIN, or a PIN prompt it opened and never finished
+        (closed, cancelled, timed out). PIN_ATTEMPTS of them lock the address out for LOCKOUT_SEC,
+        doubled each time it is locked out again (up to LOCKOUT_MAX_SEC), so a PC on a shared LAN
+        cannot keep the PIN coming up on this screen during a set."""
+        now = time.monotonic()
+        count, until, level = self._failures.get(ip, (0, 0.0, 0))
+        if count >= pr.PIN_ATTEMPTS:                              # the lockout is over
+            count = 0
+            if now - until > pr.LOCKOUT_MAX_SEC:
+                level = 0                                         # quiet for long enough: start over
         count += 1
-        self._failures[ip] = (count, time.monotonic() + pr.LOCKOUT_SEC)
+        if count >= pr.PIN_ATTEMPTS:
+            until = now + min(pr.LOCKOUT_MAX_SEC, pr.LOCKOUT_SEC * 2 ** level)
+            level += 1
+            logger.warning("partner pairing from %s locked out for %.0f s", ip, until - now)
+        self._failures[ip] = (count, until, level)
 
     def _handle_incoming(self, sock: socket.socket, ip: str):
         owns = False
@@ -408,7 +419,10 @@ class PartnerService:
                 return
             if self._locked_out(ip):
                 sock.sendall(pr.encode_line({"t": "fail", "reason": "locked", "left": 0}))
-                raise pr.ProtocolError(f"too many wrong PINs from {ip}")
+                logger.info("refused a partner connection from %s (locked out after failed pairings)", ip)
+                self._incoming_failed(sock, owns, None)  # quietly: nothing comes up on this screen
+                owns = False
+                return
             reader = _LineReader(sock)
             hello = self._expect(reader, "hello")
             peer_id = hello.get("id")
@@ -439,22 +453,26 @@ class PartnerService:
                 self._emit("show_pin", pin=pin, peer_name=peer_name, valid_sec=pr.PIN_VALID_SEC)
                 key = None
                 deadline = time.monotonic() + pr.PIN_VALID_SEC
-                for attempt in range(pr.PIN_ATTEMPTS):
-                    line = reader.read(max(0.1, deadline - time.monotonic()))
-                    if line is None:
-                        raise pr.ProtocolError("pairing timed out")
-                    msg = pr.decode_line(line)
-                    if msg.get("t") == "abort":
-                        raise pr.ProtocolError("pairing cancelled by the partner")
-                    if msg.get("t") != "auth":
-                        raise pr.ProtocolError("unexpected message during pairing")
-                    candidate = pr.confirm_key(shared, ts, pin=pin)
-                    if pr.proof_ok(candidate, "i", ts, msg.get("proof")):
-                        key = candidate
-                        break
-                    left = pr.PIN_ATTEMPTS - attempt - 1
-                    self._note_failure(ip)
-                    sock.sendall(pr.encode_line({"t": "fail", "reason": "pin", "left": left}))
+                try:
+                    for attempt in range(pr.PIN_ATTEMPTS):
+                        line = reader.read(max(0.1, deadline - time.monotonic()))
+                        if line is None:
+                            raise pr.ProtocolError("pairing timed out")
+                        msg = pr.decode_line(line)
+                        if msg.get("t") == "abort":
+                            raise pr.ProtocolError("pairing cancelled by the partner")
+                        if msg.get("t") != "auth":
+                            raise pr.ProtocolError("unexpected message during pairing")
+                        candidate = pr.confirm_key(shared, ts, pin=pin)
+                        if pr.proof_ok(candidate, "i", ts, msg.get("proof")):
+                            key = candidate
+                            break
+                        left = pr.PIN_ATTEMPTS - attempt - 1
+                        self._note_failure(ip)
+                        sock.sendall(pr.encode_line({"t": "fail", "reason": "pin", "left": left}))
+                except (OSError, ConnectionError, pr.ProtocolError, ValueError):
+                    self._note_failure(ip)             # the PIN was shown and the pairing never finished
+                    raise
                 if key is None:
                     raise pr.ProtocolError("wrong PIN")
             self._failures.pop(ip, None)
