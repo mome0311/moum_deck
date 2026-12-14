@@ -75,6 +75,7 @@ class ControllerManager:
         # loop shows a test pattern instead of deck state: None = Identify (everything
         # blinks), a target = that one control's LED (Controller Setup "LED test").
         self._led_errors = RateLimitedLog()
+        self._scan_errors = RateLimitedLog()
         # every device seen by the last scan, used or not: controller_id -> (kind, label)
         self._detected: dict[str, tuple[str, str]] = {}
         self._led_override: dict[str, tuple[float, str | None]] = {}
@@ -239,7 +240,10 @@ class ControllerManager:
     # ---- polling -----------------------------------------------------
     def _poll_loop(self):
         while self._running:
-            self._check_devices()
+            try:
+                self._check_devices()
+            except Exception as exc:  # noqa: BLE001 - this thread is all of hotplug: it must outlive any one bad scan
+                self._scan_errors.error("controller scan", exc)
             time.sleep(POLL_INTERVAL_SEC)
 
     def _check_devices(self):
@@ -256,8 +260,13 @@ class ControllerManager:
         for cid, mapping_dict in list(self.settings.custom_hid_mappings.items()):
             if cid == S2MK3_CONTROLLER_ID:
                 continue
-            mapping = HidMapping.from_dict(mapping_dict)
-            path = find_device_path(mapping)
+            try:
+                mapping = HidMapping.from_dict(mapping_dict)
+                path = find_device_path(mapping)
+            except Exception as exc:  # noqa: BLE001 - a broken saved mapping: skip that device, scan the rest
+                self.open_errors[cid] = f"saved mapping could not be read: {exc}"
+                self._scan_errors.error(f"saved mapping of {cid}", exc)
+                continue
             if path is not None:
                 present[cid] = ("hid", mapping.name, path)
         detected = {cid: (kind, label) for cid, (kind, label, _p) in present.items()}
@@ -288,6 +297,23 @@ class ControllerManager:
         return None
 
     def _setup_locked(self, cid: str, kind: str, label: str, slot: str, hid_path):
+        try:
+            driver, session = self._make_driver_locked(cid, kind, label, slot, hid_path)
+            driver.start()
+        except Exception as exc:  # noqa: BLE001 - e.g. another DJ app holds the device
+            # exclusively, or a saved mapping no longer loads. Uncaught, this would kill the
+            # polling thread and stop all hotplug detection; record it for Controller Setup to
+            # show and retry next poll.
+            self.open_errors[cid] = str(exc)
+            return
+        self.open_errors.pop(cid, None)
+
+        self._active[cid] = _ActiveController(slot=slot, driver=driver, session=session, kind=kind, label=label)
+        self._slot_to_controller[slot] = cid
+        if self.on_status_change:
+            self.on_status_change(slot, True, label)
+
+    def _make_driver_locked(self, cid: str, kind: str, label: str, slot: str, hid_path):
         deck_ids = DECK_PAIRS[slot]
         session = ControllerSession(cid, self.mixer, deck_ids, on_ui_action=self.on_ui_action)
 
@@ -310,19 +336,7 @@ class ControllerManager:
                     mapping.fill_missing_from(known)
             driver = GenericMidiDriver(cid, label, mapping, session.handle,
                                         on_learned=lambda _t, p=label: self._persist_midi_mapping(p))
-        try:
-            driver.start()
-        except Exception as exc:  # noqa: BLE001 - e.g. another DJ app holds the device
-            # exclusively. Uncaught, this would kill the polling thread and stop all
-            # hotplug detection; record it for Controller Setup to show and retry next poll.
-            self.open_errors[cid] = str(exc)
-            return
-        self.open_errors.pop(cid, None)
-
-        self._active[cid] = _ActiveController(slot=slot, driver=driver, session=session, kind=kind, label=label)
-        self._slot_to_controller[slot] = cid
-        if self.on_status_change:
-            self.on_status_change(slot, True, label)
+        return driver, session
 
     def _teardown_locked(self, cid: str):
         info = self._active.pop(cid)

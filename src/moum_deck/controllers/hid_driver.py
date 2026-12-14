@@ -172,6 +172,7 @@ class GenericHidDriver:
         self.mapping = mapping or HidMapping(name=controller_id)
         self.on_learned = on_learned  # (target: str) -> None, after a learned binding is stored
         self._device = None
+        self._io_lock = threading.Lock()    # output writes vs. close (see stop)
         self._thread: threading.Thread | None = None
         self._running = False
         self._lock = threading.Lock()
@@ -220,9 +221,13 @@ class GenericHidDriver:
         self._running = False
         if self._thread:
             self._thread.join(timeout=1.0)
-        if self._device:
+        # under the I/O lock: the LED thread may be inside a write right now, and closing the
+        # native handle under it is a use-after-free in hidapi. Cleared so later writes no-op.
+        with self._io_lock:
+            device, self._device = self._device, None
+        if device:
             try:
-                self._device.close()
+                device.close()
             except Exception:  # noqa: BLE001 - already gone (unplugged)
                 pass
 

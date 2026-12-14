@@ -227,3 +227,41 @@ def test_device_that_fails_to_open_does_not_stop_detection(monkeypatch, mixer):
     mgr._check_devices()  # must not raise
     assert mgr.label_for_slot("slot1") == "Controller A"
     assert "device busy" in mgr.open_errors["hid:s2mk3"]
+
+
+# ---- a broken saved mapping or a failing scan must never end hotplug detection ----------------
+def test_a_broken_saved_hid_mapping_skips_that_device_but_keeps_detecting(monkeypatch, mixer):
+    monkeypatch.setattr(GenericMidiDriver, "list_ports", staticmethod(lambda: ["Controller A"]))
+    monkeypatch.setattr(S2Mk3Driver, "find_device_path", staticmethod(lambda: None))
+    mgr = _manager(mixer)
+    mgr.settings.custom_hid_mappings["hid:1234:5678"] = {"name": "x", "bindings": {"1:SYNC": {"bogus": 1}}}
+    mgr._check_devices()                                   # must not raise
+    assert mgr.label_for_slot("slot1") == "Controller A"
+    assert "hid:1234:5678" in mgr.open_errors
+
+
+def test_a_broken_saved_midi_mapping_is_reported_not_raised(monkeypatch, mixer):
+    monkeypatch.setattr(GenericMidiDriver, "list_ports", staticmethod(lambda: ["Controller A", "Controller B"]))
+    monkeypatch.setattr(S2Mk3Driver, "find_device_path", staticmethod(lambda: None))
+    mgr = _manager(mixer)
+    mgr.settings.custom_midi_mappings["Controller A"] = {"note_map": {"bad": "1:SYNC"}}
+    mgr._check_devices()                                   # must not raise
+    assert "midi:Controller A" in mgr.open_errors
+    assert mgr.label_for_slot("slot1") == "Controller B"   # the other device still gets a slot
+
+
+def test_the_poll_thread_survives_a_failing_scan(monkeypatch, mixer):
+    monkeypatch.setattr(manager_module, "POLL_INTERVAL_SEC", 0.0)
+    mgr = _manager(mixer)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("scan failed once")
+        if len(calls) >= 3:
+            mgr._running = False
+    mgr._check_devices = flaky
+    mgr._running = True
+    mgr._poll_loop()                                       # returns only because flaky() stops it
+    assert len(calls) == 3

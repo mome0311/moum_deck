@@ -340,10 +340,11 @@ class S2Mk3Driver(GenericHidDriver):
                 report[base + pad_index] = LED_OFF
 
     def send_led_report(self, payload: bytes) -> bool:
-        if not self._device:
-            return False
         try:
-            self._device.write(payload)
+            with self._io_lock:             # never write while stop() closes the handle
+                if not self._device:
+                    return False
+                self._device.write(payload)
             return True
         except Exception as exc:  # noqa: BLE001 - LED feedback must never take down the app
             self.led_write_failures += 1
