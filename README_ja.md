@@ -541,7 +541,9 @@ Help › Check for updates… からやり直すか、リリースのページ�
 - USB メモリ: `/Volumes` 配下のうち、外付けの物理ドライブだけを USB として扱います（.dmg のディスクイメージ、ネットワーク共有、内蔵ボリュームは対象外）。
 - キーボードショートカット: 画面の案内の「Ctrl+L」などは、Mac では「⌘L」と表示され、⌘ キーで操作します。
 - m4a / ALAC には Windows と同じく `ffmpeg` が必要です（Homebrew 等で入れて PATH に追加）。
-- .app / .dmg は GitHub Actions で作成します（バージョンのタグを push すると、Intel 用と Apple Silicon 用の .dmg）。アプリ内アップデートは、Mac では .dmg を開くところまでです（入れ替えは手動）。
+- .app / .dmg は GitHub Actions で作成します（バージョンのタグを push すると、Intel 用と Apple Silicon 用の .dmg）。
+  タグのリリースがまだ無いときは**下書き（draft）**として作り、.dmg を添付します。アプリの更新確認は下書きを見ないので、
+  Windows のインストーラーとリリースノートを足してから、GitHub で手動で公開してください。アプリ内アップデートは、Mac では .dmg を開くところまでです（入れ替えは手動）。
 - 署名は簡易署名（ad-hoc）のみで、Apple の Developer ID 署名と公証はしていません。ダウンロードした .app は Gatekeeper に止められるので、
   初回は システム設定 › プライバシーとセキュリティ の「このまま開く」、または `xattr -dr com.apple.quarantine "/Applications/moum deck.app"` で開きます
   （macOS 15 以降は右クリック →「開く」が使えません）。表示をなくすには Apple Developer Program の登録と、ビルドへの署名・公証の組み込みが必要です。
