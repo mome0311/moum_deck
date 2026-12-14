@@ -132,3 +132,38 @@ def test_s2mk3_update_leds_is_noop_without_device():
     state = DeckLedState(loaded=False, playing=False, cue_lit=False, keylock=False, quantize=True,
                           loop_active=False, pad_mode=Action.PAD_MODE_HOTCUE, hot_cue_pads=_hot_cue_pads())
     driver.update_leds(deck_slot=0, state=state)  # must not raise
+
+
+def test_s2mk3_stop_never_closes_the_device_under_a_running_led_write():
+    import threading
+    import time as _time
+
+    events = []
+
+    class SlowDevice:
+        closed = False
+
+        def write(self, payload):
+            events.append("write-start")
+            assert not self.closed, "write on a closed handle"
+            _time.sleep(0.05)
+            assert not self.closed, "handle closed during the write"
+            events.append("write-end")
+
+        def close(self):
+            self.closed = True
+            events.append("close")
+
+    driver = S2Mk3Driver("ctrl3", device_path=b"fake", on_event=lambda e: None)
+    dev = SlowDevice()
+    driver._device = dev
+    errors = []
+    writer = threading.Thread(target=lambda: errors.append(driver.send_led_report(b"\x80" * 10)))
+    writer.start()
+    _time.sleep(0.01)                                       # the write is in progress
+    driver.stop()
+    writer.join()
+    assert events == ["write-start", "write-end", "close"]
+    assert driver._device is None and dev.closed
+    assert driver.send_led_report(b"\x80" * 10) is False    # later writes are no-ops
+    assert driver.led_write_failures == 0
