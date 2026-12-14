@@ -111,11 +111,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           ls -l dmg
-          # never publish from here: the app's update check reads this repository's latest
-          # published release, and this one has no Windows installer or release notes yet
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" \
-              --notes "Draft with the macOS builds. Add the Windows installer and the release notes, then publish."
+          tag="$GITHUB_REF_NAME"
+          # Never publish from here: the app's update check reads this repository's latest
+          # published release, and this one has no Windows installer or release notes yet.
+          #
+          # Find the release of this tag through the list endpoint, not through
+          # "gh release view <tag>" / GET releases/tags/{tag}: that endpoint only returns
+          # published releases, so a draft made by an earlier run (a re-run of this workflow,
+          # or the Windows side) would not be found and a second draft would be created.
+          # The list endpoint returns drafts as well for a token with contents: write.
+          id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+                 --jq ".[] | select(.tag_name == \"$tag\") | .id" | sed -n 1p)   # sed reads all input: no SIGPIPE under pipefail
+          if [ -z "$id" ]; then
+            id=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" -f name="$tag" \
+                   -F draft=true \
+                   -f body="Draft with the macOS builds. Add the Windows installer and the release notes, then publish." \
+                   --jq .id)
           fi
-          gh release upload "$GITHUB_REF_NAME" dmg/*.dmg --clobber
+          echo "release id: $id"
+          # Upload by release id with the documented REST upload endpoint, so a draft is
+          # addressed exactly and nothing depends on how a gh version looks a release up.
+          # An asset of the same name is deleted first (what "gh release upload --clobber" did).
+          for f in dmg/*.dmg; do
+            name=$(basename "$f")
+            old=$(gh api "repos/$GH_REPO/releases/$id/assets?per_page=100" \
+                    --jq ".[] | select(.name == \"$name\") | .id")
+            if [ -n "$old" ]; then
+              gh api -X DELETE "repos/$GH_REPO/releases/assets/$old"
+            fi
+            enc=$(jq -rn --arg n "$name" '$n | @uri')
+            curl -fsS -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @"$f" \
+              "https://uploads.github.com/repos/$GH_REPO/releases/$id/assets?name=$enc" > /dev/null
+            echo "uploaded $name"
+          done
