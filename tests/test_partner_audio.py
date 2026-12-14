@@ -163,6 +163,25 @@ def test_lost_packets_are_hidden_with_a_fade_not_a_click():
     assert step.max() < 0.12                                                          # no jump bigger than the sine itself makes
 
 
+def test_a_long_dropout_is_skipped_in_one_step_without_stalling_the_reader():
+    jb = pa.JitterBuffer(44100)
+    src = sine(440, 256 * 40, 44100, amp=0.6)
+    pk = packets(src, 44100)
+    for seq, block in pk[:20]:
+        jb.write_packet(1, seq, 44100, block, now=seq * 0.005)
+    jb.read(512)
+    gap = 5000                                                                        # ~29 s of packets lost (Wi-Fi gone)
+    start = time.perf_counter()
+    for i, (_seq, block) in enumerate(pk[20:30]):
+        jb.write_packet(1, 20 + gap + i, 44100, block, now=1.0 + i * 0.005)
+    elapsed = time.perf_counter() - start
+    assert jb.stats["lost"] == gap
+    assert elapsed < 0.05                                                             # was O(gap^2) copies under the lock
+    assert len(jb._buf) < 256 * (pa.MAX_HIDDEN_PACKETS + 40)                         # the silence is capped
+    played = np.concatenate([jb.read(256) for _ in range(20)])
+    assert np.isfinite(played).all() and played.any()                                # and the audio comes back
+
+
 def test_late_packets_are_dropped_not_played_twice():
     jb = pa.JitterBuffer(44100)
     src = sine(440, 256 * 30, 44100)

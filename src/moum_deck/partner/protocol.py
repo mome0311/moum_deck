@@ -157,7 +157,9 @@ def decode_line(line: bytes) -> dict:
         raise ProtocolError("message too long")
     try:
         obj = json.loads(line.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        # RecursionError: a line of thousands of nested brackets (fits in MAX_LINE) is not JSON
+        # this app ever sends - it must fail like any other bad line, not escape the handlers
         raise ProtocolError("not JSON") from exc
     if not isinstance(obj, dict):
         raise ProtocolError("not an object")
@@ -214,7 +216,7 @@ def parse_discovery(data: bytes) -> dict | None:
         return None
     try:
         obj = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(obj, dict) or obj.get("app") != APP_ID or obj.get("v") != PROTOCOL_VERSION:
         return None

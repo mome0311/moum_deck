@@ -273,6 +273,7 @@ class PartnerService:
 
     def _run_initiator(self, ip: str, port: int):
         sock = None
+        owns = True                                    # this attempt holds the busy slot
         try:
             sock = socket.create_connection((ip, port), timeout=5)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -311,9 +312,13 @@ class PartnerService:
             if mode == "pin":
                 self._remember(peer_id, peer_name, pr.long_secret(shared, ts))
             link = _Link(sock, reader, pr.Session(pr.session_key(key, ts), "i"), peer_id, peer_name, "initiator")
+            owns = False                               # from here _run_link frees the slot itself
             self._run_link(link)
         except (OSError, ConnectionError, pr.ProtocolError, ValueError) as exc:
-            self._finish_failed(sock, str(exc))
+            self._finish_failed(sock, str(exc), release=owns)
+        except Exception:  # noqa: BLE001 - anything else must still free the connection slot
+            logger.exception("partner connection failed unexpectedly")
+            self._finish_failed(sock, "the connection failed unexpectedly", release=owns)
 
     def _pin_rounds(self, sock, reader, peer_name: str, shared: bytes, ts: bytes):
         """Ask the user for the PIN shown on the other PC; the partner allows PIN_ATTEMPTS tries."""
@@ -355,14 +360,15 @@ class PartnerService:
             self._trusted[peer_id] = {"name": name, "secret": secret.hex()}
         self._emit("paired", peer_id=peer_id, name=name, trusted=self.trusted())
 
-    def _finish_failed(self, sock, reason: str):
+    def _finish_failed(self, sock, reason: str, release: bool = True):
         if sock is not None:
             try:
                 sock.close()
             except OSError:
                 pass
-        with self._lock:
-            self._busy = False
+        if release:
+            with self._lock:
+                self._busy = False
         self._pin_wait = None
         self._emit("error", message=reason)
 
@@ -456,18 +462,27 @@ class PartnerService:
             if mode == "pin":
                 self._remember(peer_id, peer_name, pr.long_secret(shared, ts))
             link = _Link(sock, reader, pr.Session(pr.session_key(key, ts), "r"), peer_id, peer_name, "responder")
+            owns = False                               # from here _run_link frees the slot itself
             self._run_link(link)
         except (OSError, ConnectionError, pr.ProtocolError, ValueError) as exc:
-            try:
-                sock.close()
-            except OSError:
-                pass
-            if owns:
-                with self._lock:
-                    self._busy = False
-            self._emit("pin_closed")
-            if not isinstance(exc, ConnectionError):
-                self._emit("error", message=str(exc))
+            self._incoming_failed(sock, owns, None if isinstance(exc, ConnectionError) else str(exc))
+        except Exception:  # noqa: BLE001 - anything else must still free the connection slot
+            logger.exception("incoming partner connection failed unexpectedly")
+            self._incoming_failed(sock, owns, "the connection failed unexpectedly")
+
+    def _incoming_failed(self, sock: socket.socket, owns: bool, reason: str | None):
+        """Close an incoming connection that did not become a link, and free the slot it held, so
+        the next connection (either way) is not refused as busy until the app restarts."""
+        try:
+            sock.close()
+        except OSError:
+            pass
+        if owns:
+            with self._lock:
+                self._busy = False
+        self._emit("pin_closed")
+        if reason is not None:
+            self._emit("error", message=reason)
 
     # ---- the live link --------------------------------------------------------------------
     def _run_link(self, link: _Link):

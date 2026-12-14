@@ -479,7 +479,7 @@ def _device_key(name: str) -> str:
     return name.strip()
 
 
-def mix_cue_into_main(master: np.ndarray, cue: np.ndarray, bus) -> np.ndarray:
+def mix_cue_into_main(master: np.ndarray, cue: np.ndarray, bus, mute_master: bool = False) -> np.ndarray:
     """Master + the cued decks for a shared output (monitor = master device). The cue bus is
     cued * (1 - mix) * vol + master * mix * vol; only the cued part is added (the master is
     already there), so CUE/MST fully to MST = plain master, towards CUE = more pre-listen,
@@ -488,7 +488,9 @@ def mix_cue_into_main(master: np.ndarray, cue: np.ndarray, bus) -> np.ndarray:
         extra = cue
     else:
         extra = cue - master * np.float32(bus.mix * bus.volume)
-    out = master + extra
+    # mute_master: this PC sends its master to a partner and keeps its own speakers quiet - only
+    # the pre-listen (the cued part) is heard here, never the master itself
+    out = extra.copy() if mute_master else master + extra
     peak = float(np.max(np.abs(out))) if out.size else 0.0
     if peak > 1.0:
         np.tanh(out, out=out)
@@ -785,10 +787,12 @@ class AudioEngine:
             own_cue = cue_outputs.get(cfg.controller_id)
             main = master
             partner = self.partner_audio
-            if partner is not None and partner.mute_main:
+            mute = partner is not None and partner.mute_main
+            if mute:
                 main = np.zeros_like(master)                  # sending: this PC's speakers stay quiet
             if own_cue is not None and self._cue_into_main.get(cfg.controller_id):
-                main = mix_cue_into_main(master, own_cue, self.mixer.cue_buses.get(cfg.controller_id))
+                main = mix_cue_into_main(master, own_cue, self.mixer.cue_buses.get(cfg.controller_id),
+                                         mute_master=mute)
             if cfg.main_channels[1] < channels:
                 outdata[:, cfg.main_channels[0]] = main[:, 0]
                 outdata[:, cfg.main_channels[1]] = main[:, 1]

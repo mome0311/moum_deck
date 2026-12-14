@@ -54,6 +54,7 @@ FILL_SMOOTH_SEC = 2.0                          # the cushion is measured through
 MAX_ADJUST = 0.003                             # never bend the rate by more than 0.3 %
 LOSS_WAIT_SEC = 0.03                           # how long a gap may stay open before the packet counts as lost
 LOSS_PENDING = 6                               # ... or how many later packets may arrive while it is still missing
+MAX_HIDDEN_PACKETS = 8                         # at most this much silence stands in for a run of lost packets
 SAMPLE_RATES = (8000, 192000)                  # accepted sender rates
 
 
@@ -167,19 +168,25 @@ class JitterBuffer:
             if self._gap_since is None:
                 self._gap_since = now
             if len(self._pending) >= LOSS_PENDING or now - self._gap_since >= LOSS_WAIT_SEC:
-                self.stats["lost"] += 1                              # give up on it: hide the hole, go on
-                self._hide_loss()
-                self._next_seq = (self._next_seq + 1) & 0xFFFFFFFF
+                # give up on the whole run of missing packets up to the first one that did arrive, in one
+                # step: after a long dropout (Wi-Fi gone for seconds) that run is thousands of packets, and
+                # hiding them one by one copied the buffer once per packet while holding the lock the audio
+                # callback waits on - the master stalled. A short run keeps its length of silence; a long
+                # one is capped (the reader skips ahead anyway when far too much is queued).
+                missing = min((s - self._next_seq) & 0xFFFFFFFF for s in self._pending)
+                self.stats["lost"] += missing
+                self._hide_loss(min(missing, MAX_HIDDEN_PACKETS))
+                self._next_seq = (self._next_seq + missing) & 0xFFFFFFFF
                 self._gap_since = None
                 continue
             return
 
     FADE_FRAMES = 64                            # ~1.5 ms: long enough not to click, short enough to be a blink
 
-    def _hide_loss(self):
-        """A packet is gone for good: fade the audio queued so far out, leave its place silent, and
-        let the next real packet fade in. A dip of a few milliseconds, never a click."""
-        n = len(self._last_block) if self._last_block is not None else MAX_PACKET_FRAMES
+    def _hide_loss(self, packets: int = 1):
+        """`packets` packets are gone for good: fade the audio queued so far out, leave their place
+        silent, and let the next real packet fade in. A dip of a few milliseconds, never a click."""
+        n = (len(self._last_block) if self._last_block is not None else MAX_PACKET_FRAMES) * max(1, packets)
         start = max(len(self._buf) - self.FADE_FRAMES, int(self._pos) + 3)   # only what has not been played yet
         if start < len(self._buf):
             ramp = np.linspace(1.0, 0.0, len(self._buf) - start, dtype=np.float32)[:, None]

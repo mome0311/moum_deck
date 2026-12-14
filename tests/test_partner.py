@@ -83,6 +83,12 @@ def test_garbage_never_breaks_the_parsers():
         assert pr.parse_discovery(data) is None
     with pytest.raises(pr.ProtocolError):
         pr.decode_line(b"x" * (pr.MAX_LINE + 1))
+    deep = b"[" * 20000                       # fits in MAX_LINE, but makes json.loads raise RecursionError
+    assert len(deep) < pr.MAX_LINE
+    with pytest.raises(pr.ProtocolError):
+        pr.decode_line(deep)
+    with pytest.raises(pr.ProtocolError):
+        sess.open(deep)
     with pytest.raises(pr.ProtocolError):
         pr.encode_line({"x": "y" * pr.MAX_LINE})
     for bad in (None, 5, "zz", "a" * 700, "g" * 10):
@@ -279,6 +285,7 @@ def test_a_second_connection_while_one_is_live_is_turned_away(pair):
 def test_garbage_on_the_tcp_port_is_survived(pair):
     a, b = pair
     for payload in (b"\x00\xff" * 100, b"GET / HTTP/1.1\r\n\r\n", b"{" * 200 + b"\n", b"x" * (pr.MAX_LINE + 10),
+                    b"[" * 20000 + b"\n",                                       # RecursionError in json.loads
                     json.dumps({"t": "hello", "v": 1, "id": "zz", "pub": "1", "nonce": "00"}).encode() + b"\n",
                     json.dumps({"t": "hello", "v": 1, "id": pr.new_id(), "name": "x", "pub": "2",
                                 "nonce": "00" * 16}).encode() + b"\n"):
@@ -501,3 +508,18 @@ def test_partner_is_off_by_default_and_in_the_gear_menu(qtbot):
         assert "Partner PC..." in labels and labels.index("Partner PC...") < labels.index("Controller Setup...")
     finally:
         _close(w)
+
+
+def test_an_unexpected_error_while_connecting_out_frees_the_connection_slot(pair, monkeypatch):
+    a, b = pair
+
+    def boom(*_a, **_k):
+        raise RuntimeError("unexpected")
+    monkeypatch.setattr(pr, "dh_new", boom)
+    assert dial(b, a)
+    assert wait_for(lambda: "error" in b.kinds())
+    assert wait_for(lambda: not b.service._busy and not a.service._busy)
+    monkeypatch.undo()
+    b.auto_pin = lambda: (wait_for(lambda: a.pin is not None) and a.pin)
+    assert dial(b, a)                                                                # the next try still works
+    assert wait_for(lambda: "connected" in a.kinds())

@@ -124,5 +124,45 @@ def test_cue_mixed_into_main_adds_only_the_cued_decks():
     assert np.max(np.abs(loud)) <= 1.0                            # soft-limited
 
 
+def test_cue_mixed_into_main_keeps_the_master_out_while_the_speakers_are_muted():
+    import numpy as np
+
+    class Bus:
+        mix, volume = 0.5, 1.0
+    master = np.full((4, 2), 0.2, np.float32)
+    cued = np.full((4, 2), 0.3, np.float32)
+    bus_out = cued * (1 - Bus.mix) * Bus.volume + master * Bus.mix * Bus.volume
+    out = eng.mix_cue_into_main(master, bus_out, Bus, mute_master=True)
+    assert np.allclose(out, 0.15)                                 # only the pre-listen, no master
+    Bus.mix = 1.0
+    out = eng.mix_cue_into_main(master, master * 1.0, Bus, mute_master=True)
+    assert np.allclose(out, 0.0)                                  # CUE/MST fully to master: silent
+
+
+def test_primary_output_stays_quiet_while_sending_even_with_cue_mixed_into_main():
+    import numpy as np
+    engine = eng.AudioEngine(["1", "2"])
+    try:
+        master = np.full((64, 2), 0.5, np.float32)
+        engine.mixer.tick = lambda frames: (master[:frames], {"c1": np.zeros((frames, 2), np.float32)})
+
+        class Partner:
+            mute_main = True
+
+            def push(self, block):
+                pass
+        engine.partner_audio = Partner()
+        engine._cue_into_main["c1"] = True
+        cfg = eng.OutputDeviceConfig(controller_id="c1", device_name_or_index=0, is_master_output=True,
+                                     channel_count=2)
+        callback = engine._make_primary_callback(cfg, 2)
+        out = np.ones((64, 2), np.float32)
+        callback(out, 64, None, None)
+        assert engine.callback_errors == 0                         # (an exception would also give silence)
+        assert not out.any()                                      # the master is not heard here
+    finally:
+        engine.close()
+
+
 def test_monitor_hand_over_buffer_is_about_one_block():
     assert eng.ring_target_frames(2048) == 2560 and eng.ring_target_frames(256) == 320
