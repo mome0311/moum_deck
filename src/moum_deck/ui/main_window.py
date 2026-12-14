@@ -182,7 +182,7 @@ class MainWindow(QMainWindow):
         self._job_scan_folder: str | None = None  # the folder the running scan reads
         # another app's folders whose scan a long lock cut short: the one automatic retry is used
         self._deferred_scan_retried: set[int] = set()
-        self._deferred_scan_due: list[tuple[str, int]] = []   # retries waiting for an idle window
+        self._deferred_scan_due: list[tuple[str, int, int]] = []   # (folder, source, files left): retries waiting for an idle window
         self._source_check_due = True            # also look once after start-up (registered while we were closed)
         # files whose tags another app rewrote (rescan_requests, R2): also once after start-up
         self._rescan_check_due = True
@@ -2356,7 +2356,7 @@ class MainWindow(QMainWindow):
             logger.info("scan of %s (source %s) left %d file(s) for later: trying again in %d s",
                         folder, source_id, left, DEFERRED_SCAN_RETRY_DELAY_MS // 1000)
             QTimer.singleShot(DEFERRED_SCAN_RETRY_DELAY_MS, self,
-                              lambda: self._on_deferred_scan_retry(folder, source_id))
+                              lambda: self._on_deferred_scan_retry(folder, source_id, left))
             self.statusBar().showMessage(tr(
                 "Scan stopped part way ({k} file(s) left) because another app is using the library; "
                 "moum deck tries again shortly: {path}", k=left, path=folder), 15000)
@@ -2368,19 +2368,21 @@ class MainWindow(QMainWindow):
             "this folder were not read:\n{path}\n\nOnce that app has finished, open Settings > Library "
             "and press Rescan for this folder.", n=left, path=folder))
 
-    def _on_deferred_scan_retry(self, folder: str, source_id: int):
-        self._deferred_scan_due.append((folder, source_id))
+    def _on_deferred_scan_retry(self, folder: str, source_id: int, left: int):
+        self._deferred_scan_due.append((folder, source_id, left))
         self._start_deferred_scans()             # else: the next idle tick picks it up
 
     def _start_deferred_scans(self):
         """The one automatic retry of a folder another app registered whose scan was cut short
-        (only while the window is idle, and only if the folder is still a source)."""
+        (only while the window is idle, and only if the folder is still a source and still there:
+        a folder that is gone - a drive taken out meanwhile - would "scan" as empty and be marked
+        scanned with its files never read)."""
         if not self._deferred_scan_due or not self._library_idle():
             return
         store = self.library.stores["local"][0]
         if store.in_memory or store.closed:
             return                               # still due: the real library is not open
-        folder, source_id = self._deferred_scan_due[0]
+        folder, source_id, left = self._deferred_scan_due[0]
         try:
             still_a_source = any(r["id"] == source_id for r in store.list_source_rows())
         except Exception:  # noqa: BLE001 - a background check must never take the window down
@@ -2389,6 +2391,16 @@ class MainWindow(QMainWindow):
         if not still_a_source:
             self._deferred_scan_due.pop(0)
             logger.info("not scanning %s again: its source was removed", folder)
+            return
+        if not Path(folder).is_dir():
+            self._deferred_scan_due.pop(0)
+            logger.info("not scanning %s again: the folder is not there now", folder)
+            self.statusBar().showMessage(tr("Scan stopped part way: {k} file(s) left", k=left), 10000)
+            self._warn(tr("Scan"), tr(
+                "{n} file(s) in this folder were not read because another app (such as moum player) kept "
+                "the library busy, and the folder cannot be found now (a drive may have been removed):"
+                "\n{path}\n\nOnce it is back, open Settings > Library and press Rescan for this folder.",
+                n=left, path=folder))
             return
         if self._on_scan_folder(folder, source_id=source_id):
             self._deferred_scan_due.pop(0)

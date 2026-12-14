@@ -106,6 +106,13 @@ JA_MAIN = {
         "他のアプリがライブラリを使用中のため、スキャンを途中で止めました（残り{k}個）。"
         "少し後でもう一度読み込みます: {path}",
     "Scanning a folder again: {path}": "フォルダをもう一度スキャンしています: {path}",
+    "Scan stopped part way: {k} file(s) left": "スキャンを途中で止めました: 残り{k}個",
+    "{n} file(s) in this folder were not read because another app (such as moum player) kept "
+    "the library busy, and the folder cannot be found now (a drive may have been removed):"
+    "\n{path}\n\nOnce it is back, open Settings > Library and press Rescan for this folder.":
+        "他のアプリ（moum playerなど）がライブラリを長く使用していたため、このフォルダの{n}個のファイルを"
+        "読み込めませんでした。今はフォルダが見つかりません（ドライブが外された可能性があります）:"
+        "\n{path}\n\nフォルダが戻ったら、設定 > ライブラリ でこのフォルダの「再スキャン」を押してください。",
     "Scanning a folder another app added: {path}": "他のアプリが追加したフォルダをスキャンしています: {path}",
     "{mount} was written by a newer moum deck. It can be read, but update this app to be safe.":
         "{mount}は新しいバージョンのmoum deckで作成されています。読み込めますが、安全のためアプリを更新してください。",

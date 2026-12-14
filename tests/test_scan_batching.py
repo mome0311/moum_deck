@@ -4,6 +4,8 @@ import sqlite3
 import threading
 import time
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import soundfile as sf
@@ -207,8 +209,11 @@ def test_a_folder_another_app_added_is_scanned_again_once_by_itself(window, monk
     monkeypatch.setattr(mw, "DEFERRED_SCAN_RETRY_DELAY_MS", 0)
     store = window.library.stores["local"][0]
     folder = str(tmp_path / "Player Folder")
+    Path(folder).mkdir()
     source_id = library_sources.record_folder(store, folder)  # registered by moum player, not by us
     window._own_source_ids.discard(source_id)
+    while library_sources.next_external_folder(store, window._own_source_ids).scan:
+        pass                                                 # as if its first scan had already started
     scans = []
     monkeypatch.setattr(window, "_on_scan_folder",
                         lambda f, source_id=None: scans.append((f, source_id)) or True)
@@ -232,8 +237,11 @@ def test_the_retry_waits_for_an_idle_window_and_skips_a_removed_folder(window, m
     monkeypatch.setattr(mw, "DEFERRED_SCAN_RETRY_DELAY_MS", 0)
     store = window.library.stores["local"][0]
     kept, removed = str(tmp_path / "Kept"), str(tmp_path / "Removed")
+    Path(kept).mkdir(); Path(removed).mkdir()
     kept_id = library_sources.record_folder(store, kept)
     removed_id = library_sources.record_folder(store, removed)
+    while library_sources.next_external_folder(store, window._own_source_ids).scan:
+        pass                                                 # as if their first scans had already started
     scans = []
     monkeypatch.setattr(window, "_on_scan_folder",
                         lambda f, source_id=None: scans.append((f, source_id)) or True)
@@ -249,6 +257,31 @@ def test_the_retry_waits_for_an_idle_window_and_skips_a_removed_folder(window, m
     window._idle_source_check()
     assert scans == [(kept, kept_id)]
     assert not window._deferred_scan_due
+
+
+def test_a_folder_that_is_gone_by_the_retry_is_not_marked_scanned(window, monkeypatch, qtbot, tmp_path):
+    from moum_deck.library import sources as library_sources
+    from moum_deck.ui import main_window as mw
+
+    monkeypatch.setattr(mw, "DEFERRED_SCAN_RETRY_DELAY_MS", 0)
+    store = window.library.stores["local"][0]
+    drive = tmp_path / "USB Music"
+    drive.mkdir()
+    folder = str(drive)
+    source_id = library_sources.record_folder(store, folder)     # registered by moum player
+    window._own_source_ids.discard(source_id)
+    while library_sources.next_external_folder(store, window._own_source_ids).scan:
+        pass                                                 # as if its first scan had already started
+
+    _finish_deferred_scan(window, folder, source_id, tmp_path)
+    drive.rmdir()                                            # the drive is taken out meanwhile
+    qtbot.waitUntil(lambda: bool(window.warned), timeout=3000)
+    assert window._job_kind is None                          # no scan was started
+    assert not window._deferred_scan_due
+    row = next(r for r in store.list_source_rows() if r["id"] == source_id)
+    assert not row["last_scanned"]                           # not marked as scanned
+    assert len(window.warned) == 1
+    assert folder in window.warned[0] and "Rescan" in window.warned[0] and "2 file(s)" in window.warned[0]
 
 
 def test_a_scan_that_finishes_gets_the_retry_back(window, tmp_path):
