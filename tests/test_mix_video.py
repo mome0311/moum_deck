@@ -1398,3 +1398,56 @@ def test_dialog_chooses_the_jacket_style(qtbot):
     assert dlg.style_combo.currentData() == "cd" and dlg.options().disc_style == "cd"
     dlg.style_combo.setCurrentIndex(dlg.style_combo.findData("record"))
     assert dlg.options().disc_style == "record" and dlg._live_layers.disc.hasAlphaChannel()
+
+
+def test_the_video_waits_for_the_wav_and_is_not_joined_with_a_half_written_one(qapp, tmp_path, monkeypatch,
+                                                                                 fake_ffmpeg):
+    order = []
+    monkeypatch.setattr(encoder, "mux", lambda video, audio, out_path, ffmpeg=None: order.append("mux"))
+    rec = mix_video.MixVideoRecorder(MixVideoOptions(fmt="square", end_card_sec=0, show_logo=False), "Mix",
+                                     ffmpeg="fake")
+    rec.start(tmp_path / "mix.mp4")
+    for i in range(1, 11):
+        rec.tick(i / 10, [deck()])
+    done = threading.Event()
+    result = []
+
+    def still_writing():
+        order.append("wait")
+        return False
+
+    rec.finish(tmp_path / "mix.wav", 1.0, lambda p, e: (result.append((p, e)), done.set()), wait_audio=still_writing)
+    assert done.wait(60)
+    assert order == ["wait"]                                    # never joined with the unfinished WAV
+    assert result == [(None, mix_video.AUDIO_NOT_WRITTEN)]
+
+    order.clear()
+    rec2 = mix_video.MixVideoRecorder(MixVideoOptions(fmt="square", end_card_sec=0, show_logo=False), "Mix",
+                                      ffmpeg="fake")
+    rec2.start(tmp_path / "mix2.mp4")
+    rec2.tick(0.1, [deck()])
+    done.clear()
+    rec2.finish(tmp_path / "mix2.wav", 0.1, lambda p, e: done.set(), wait_audio=lambda: order.append("wait") or True)
+    assert done.wait(60)
+    assert order == ["wait", "mux"]                             # the WAV is closed before it is read
+
+
+def test_saved_note_waits_until_the_wav_is_really_written(qtbot, tmp_path, monkeypatch):
+    from moum_deck.ui.main_window import MainWindow
+    w = MainWindow()
+    try:
+        wav = _fake_recording(w, monkeypatch, tmp_path)
+        w.settings.mix_video = MixVideoOptions(enabled=False)
+        written = [False]
+        monkeypatch.setattr(w.audio_engine.recorder, "wait_closed", lambda path=None, timeout=None: written[0])
+        w._toggle_recording()
+        w._toggle_recording()
+        assert not _saved_notes(w)                                    # a slow disk is still writing it
+        assert "Recording saved" not in w.statusBar().currentMessage()
+        written[0] = True
+        qtbot.waitUntil(lambda: len(_saved_notes(w)) == 1, timeout=3000)
+        assert _saved_notes(w)[0].wav_path == wav
+        assert "Recording saved" in w.statusBar().currentMessage()
+    finally:
+        w.audio_engine.recorder._recording = False
+        _close(w)

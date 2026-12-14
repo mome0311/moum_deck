@@ -213,9 +213,10 @@ def test_new_recording_does_not_start_with_a_leftover_block_of_the_previous_one(
 
     rec = Recorder()
     rec.start(tmp_path / "a.wav", SR)
+    first = rec._job
     rec.stop()
     rec.push(np.ones((256, 2), dtype=np.float32))        # not recording: ignored ...
-    rec._queue.put(np.ones((256, 2), dtype=np.float32))  # ... but a push that raced stop() is queued behind the marker
+    first.queue.put(np.ones((256, 2), dtype=np.float32))  # ... and a push that raced stop() stays in that recording's queue
     rec.start(tmp_path / "b.wav", SR)
     path = rec.stop()
     assert sf.info(str(path)).frames == 0

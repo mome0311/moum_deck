@@ -67,3 +67,77 @@ def test_unwritable_log_folder_falls_back_to_stderr(tmp_path, monkeypatch):
         for h in saved_handlers:
             root.addHandler(h)
         root.setLevel(saved_level)
+
+
+def _restore_hooks(monkeypatch):
+    import sys
+    import threading
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+
+
+def _no_faulthandler(monkeypatch, calls):
+    import faulthandler
+    monkeypatch.setattr(faulthandler, "enable", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(app_main, "_crash_log_file", None)
+
+
+def _close_crash_file():
+    if app_main._crash_log_file is not None:
+        app_main._crash_log_file.close()
+
+
+def test_uncaught_errors_on_any_thread_reach_the_log(tmp_path, monkeypatch, caplog):
+    import sys
+    import threading
+    _restore_hooks(monkeypatch)
+    calls = []
+    _no_faulthandler(monkeypatch, calls)
+    seen = []
+    monkeypatch.setattr(sys, "excepthook", lambda *a: seen.append("gui"))
+    monkeypatch.setattr(threading, "excepthook", lambda args: seen.append("thread"))
+    try:
+        app_main.install_crash_logging(folder=tmp_path)
+        app_main.install_crash_logging(folder=tmp_path)   # twice: still one hook each
+        with caplog.at_level(logging.CRITICAL, logger="moum_deck.crash"):
+            try:
+                raise ValueError("boom on the gui thread")
+            except ValueError:
+                sys.excepthook(*sys.exc_info())
+
+            def worker():
+                raise RuntimeError("boom on a worker")
+            t = threading.Thread(target=worker, name="poll")
+            t.start()
+            t.join()
+        text = caplog.text
+        assert "boom on the gui thread" in text
+        assert "boom on a worker" in text and "poll" in text
+        assert seen == ["gui", "thread"]          # the previous hooks still run, once
+        assert len(calls) == 1 and calls[0]["all_threads"]
+        assert (tmp_path / app_main.CRASH_LOG_NAME).exists()
+    finally:
+        _close_crash_file()
+
+
+def test_ctrl_c_is_not_logged_as_a_crash(tmp_path, monkeypatch, caplog):
+    import sys
+    _restore_hooks(monkeypatch)
+    _no_faulthandler(monkeypatch, [])
+    monkeypatch.setattr(sys, "excepthook", lambda *a: None)
+    try:
+        app_main.install_crash_logging(folder=tmp_path)
+        with caplog.at_level(logging.CRITICAL, logger="moum_deck.crash"):
+            sys.excepthook(KeyboardInterrupt, KeyboardInterrupt(), None)
+        assert "uncaught" not in caplog.text
+    finally:
+        _close_crash_file()
+
+
+def test_a_crash_log_that_cannot_be_opened_never_stops_the_start(tmp_path, monkeypatch):
+    _restore_hooks(monkeypatch)
+    _no_faulthandler(monkeypatch, [])
+    blocker = tmp_path / "not_a_folder"
+    blocker.write_text("x")
+    app_main.install_crash_logging(folder=blocker)   # no exception
+    assert app_main._crash_log_file is None

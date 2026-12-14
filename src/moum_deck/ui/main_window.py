@@ -140,6 +140,8 @@ RIGHT_COLUMN = ["2", "4"]  # B, D
 UI_REFRESH_MS = 100   # labels, buttons, pads, library markers (~10 Hz is plenty for text)
 MOTION_REFRESH_MS = 16  # waveforms, jog platters, meters (~60 fps)
 CLOCK_REFRESH_MS = 1000
+SAVED_POLL_MS = 250   # audio-only recording on a slow disk: how often to look whether its file is closed
+MIX_VIDEO_AUDIO_WAIT_SEC = 120.0  # how long the video worker waits for the WAV to be written (close joins 180 s)
 
 
 class MainWindow(QMainWindow):
@@ -1572,16 +1574,28 @@ class MainWindow(QMainWindow):
         video, self._mix_video = self._mix_video, None
         if path:
             if video is None:
-                self.statusBar().showMessage(tr("Recording saved (audio only): {path}", path=path), 8000)
-                if announce:
-                    self._show_recording_saved(path)
+                self._announce_when_written(path, announce)
             else:
-                self.statusBar().showMessage(tr("Recording saved: {path}", path=path) + "  "
-                                             + tr("Finishing the video..."), 8000)
+                written = recorder.wait_closed(path, timeout=0)
+                self.statusBar().showMessage(
+                    (tr("Recording saved: {path}", path=path) if written else tr("Writing the recording to disk..."))
+                    + "  " + tr("Finishing the video..."), 8000)
                 self._finishing_videos.append(video)
                 wav = Path(path)
                 emit = self._relay.mix_video_done.emit
-                video.finish(wav, elapsed, lambda p, e: emit(p, e, wav, announce))
+                video.finish(wav, elapsed, lambda p, e: emit(p, e, wav, announce),
+                             wait_audio=lambda: recorder.wait_closed(wav, timeout=MIX_VIDEO_AUDIO_WAIT_SEC))
+
+    def _announce_when_written(self, path, announce: bool):
+        """The audio-only "saved" message and note, once the file is really closed: a slow disk can
+        still be writing it after stop() returned. Checks again a little later until it is."""
+        if not self.audio_engine.recorder.wait_closed(path, timeout=0):
+            self.statusBar().showMessage(tr("Writing the recording to disk..."), 2000)
+            QTimer.singleShot(SAVED_POLL_MS, self, lambda: self._announce_when_written(path, announce))
+            return
+        self.statusBar().showMessage(tr("Recording saved (audio only): {path}", path=path), 8000)
+        if announce:
+            self._show_recording_saved(path)
 
     def _on_mix_video_done(self, path, error, wav_path=None, announce=True):
         self._finishing_videos = [v for v in self._finishing_videos if v.worker is not None and v.worker.is_alive()]

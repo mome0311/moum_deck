@@ -35,6 +35,7 @@ from .mix_video_render import (
 )
 
 logger = logging.getLogger(__name__)
+AUDIO_NOT_WRITTEN = "the audio recording was still being written to disk, so the video could not be joined"
 
 
 class _Compositor(threading.Thread):
@@ -181,15 +182,19 @@ class MixVideoRecorder:
             cards.append((frame_bytes(render_moum_card(o)), o.logo_sec))
         return cards
 
-    def finish(self, wav_path: Path, elapsed: float, on_done: Callable[[Path | None, str | None], None]):
+    def finish(self, wav_path: Path, elapsed: float, on_done: Callable[[Path | None, str | None], None],
+               wait_audio: Callable[[], bool] | None = None):
         """Call after the audio recording has stopped. on_done(path, error) runs on the worker thread.
-        The closing screens are drawn here, on the GUI thread; only the piping and muxing is threaded."""
+        The closing screens are drawn here, on the GUI thread; only the piping and muxing is threaded.
+        wait_audio (run on the worker) blocks until the WAV is fully written and closed, True when it
+        is: a slow disk can still be writing it when the recording stops."""
         cards = self.closing_cards()
-        self.worker = threading.Thread(target=self._finish, args=(Path(wav_path), elapsed, cards, on_done),
+        self.worker = threading.Thread(target=self._finish,
+                                       args=(Path(wav_path), elapsed, cards, on_done, wait_audio),
                                        daemon=True, name="mix-video-finish")
         self.worker.start()
 
-    def _finish(self, wav_path: Path, elapsed: float, cards, on_done):
+    def _finish(self, wav_path: Path, elapsed: float, cards, on_done, wait_audio=None):
         try:
             if self._compositor.is_alive():
                 self._compositor.close()                           # every frame queued so far is out
@@ -207,6 +212,10 @@ class MixVideoRecorder:
             if not ok:
                 logger.warning("mix video: the picture could not be written: %s", self._writer.error)
                 on_done(None, self._writer.error or "the video could not be written")
+                return
+            if wait_audio is not None and not wait_audio():
+                logger.warning("mix video: %s was still being written; the video was not joined", wav_path)
+                on_done(None, AUDIO_NOT_WRITTEN)
                 return
             err = encoder.mux(self._tmp, wav_path, self.video_path, self._ffmpeg)
             if err:

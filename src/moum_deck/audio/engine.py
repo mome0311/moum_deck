@@ -30,6 +30,7 @@ from .dsp import LIMITER_CEILING, LevelMeter
 from .recorder import Recorder
 
 DEFAULT_BLOCK_SIZE = 512
+CLOSE_RECORDING_WAIT_SEC = 60.0  # closing the app: how long to let a slow disk finish a recording
 
 logger = logging.getLogger(__name__)
 
@@ -818,6 +819,11 @@ class AudioEngine:
     def close(self):
         if self.recorder.is_recording:
             self.recorder.stop()
+        # the app is about to end, and the writer is a daemon thread: let a slow disk finish the
+        # file first, or the WAV is left without its length in the header
+        if not self.recorder.wait_closed(timeout=CLOSE_RECORDING_WAIT_SEC):
+            logger.warning("a recording was still being written after %.0f s; closing anyway",
+                           CLOSE_RECORDING_WAIT_SEC)
         self._close_streams()
 
     def _close_streams(self):

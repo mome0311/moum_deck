@@ -80,7 +80,8 @@ def system_language() -> str:
 
 # short texts that are messages / instructions (translated), not labels (kept English)
 _SHORT_MESSAGES = frozenset({
-    "Recording saved: {path}", "Recording saved (audio only): {path}", "USB drive removed", "Cancelling...",
+    "Recording saved: {path}", "Recording saved (audio only): {path}", "Writing the recording to disk...",
+    "USB drive removed", "Cancelling...",
     "Scanning  counting files...", "Importing  reading library file...", "Reading tags  starting...",
     "Import cancelled: {n} tracks", "Import finished: {n} tracks",
     "Analysis cancelled: {n} analysed", "Analysis finished: {n} analysed", ", {k} failed",

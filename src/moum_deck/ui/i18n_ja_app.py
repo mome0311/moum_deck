@@ -60,6 +60,7 @@ JA_MAIN = {
     "Show in Explorer": "エクスプローラーで開く",
     "Show in Finder": "Finder で表示",
     "Recording saved (audio only): {path}": "録音を保存しました (音声のみ): {path}",
+    "Writing the recording to disk...": "録音ファイルを書き込んでいます...",
     "Recording audio and video to {path}": "音声と映像を録画中: {path}",
     "Recording audio only (video is off in Rec settings): {path}":
         "音声のみを録音中 (録画設定で映像がオフです): {path}",
