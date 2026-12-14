@@ -2222,6 +2222,11 @@ class MainWindow(QMainWindow):
             if result.failed:
                 names = "\n".join(p.name for p, _ in result.failed[:10])
                 self._warn(tr("Scan"), tr("Some files could not be read:\n{names}", names=names))
+            if result.deferred:
+                self._warn(tr("Scan"), tr(
+                    "Another app (such as moum player) kept the library busy for too long, so {n} file(s) "
+                    "were left for the next scan. Scan again once that app has finished.",
+                    n=len(result.deferred)))
             n = len(result.added_or_updated)
             self.statusBar().showMessage(
                 tr("Scan cancelled: {n} added/updated", n=n) if cancelled else tr("Scan finished: {n} added/updated", n=n), 6000)
@@ -2382,7 +2387,7 @@ class MainWindow(QMainWindow):
         def work(progress, should_cancel):
             result = scan_folder(store, Path(folder), store_root=None, progress=progress,
                                  should_cancel=should_cancel, yield_sec=0.002)
-            if not result.cancelled:
+            if not result.cancelled and not result.deferred:   # a folder left half done is not "scanned"
                 library_sources.finish_source(store, source_id)
             return result
         self._run_job("scan", work)

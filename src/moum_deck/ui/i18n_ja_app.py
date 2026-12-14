@@ -93,6 +93,10 @@ JA_MAIN = {
         "使っています。使えるようになったら、moum deckが自動で本来のライブラリに切り替えます。"
         "それまでの変更は保存されません。変更した場合は、moum deckを起動し直すと本来のライブラリが開きます。",
     "The library is open now: changes are saved again.": "ライブラリを開けました。変更はまた保存されます。",
+    "Another app (such as moum player) kept the library busy for too long, so {n} file(s) "
+    "were left for the next scan. Scan again once that app has finished.":
+        "他のアプリ（moum playerなど）がライブラリを長く使用していたため、{n}個のファイルは次のスキャンに"
+        "回しました。そのアプリの処理が終わってから、もう一度スキャンしてください。",
     "Scanning a folder another app added: {path}": "他のアプリが追加したフォルダをスキャンしています: {path}",
     "{mount} was written by a newer moum deck. It can be read, but update this app to be safe.":
         "{mount}は新しいバージョンのmoum deckで作成されています。読み込めますが、安全のためアプリを更新してください。",

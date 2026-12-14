@@ -326,6 +326,10 @@ def open_store(db_path: Path, allow_recreate: bool = True, wal: bool = False) ->
     return store, f"unreadable ({first}); changes will not be saved this session"
 
 
+class WriteCancelled(Exception):
+    """write_scanned gave up because the caller cancelled while the file was locked."""
+
+
 class LibraryStore:
     def __init__(self, db_path: Path | str, wal: bool = False, open_timeout_ms: int | None = None):
         """`wal`: put the file in WAL journal mode (readers and one writer no longer block
@@ -609,14 +613,17 @@ class LibraryStore:
                   track.track_number, track.disc_number, track.file_added_at or None) + extra_vals
         return sql, params
 
-    def write_scanned(self, items: list[tuple[Track, float]]) -> list[int]:
+    def write_scanned(self, items: list[tuple[Track, float]],
+                      should_cancel=None) -> list[int]:
         """The tracks a folder scan read, with each file's mtime: written in ONE transaction
         (one commit for the whole batch instead of two per file). Row ids in `items` order.
 
         A file locked by another app (moum player writing) is waited for in short attempts
         with the connection lock released in between, so the window's reads of this store are
         never held up behind the scan's wait (they would freeze for the whole busy timeout).
-        Raises after SCAN_WRITE_GIVE_UP_SEC, or at once for any other error (nothing written)."""
+        Raises after SCAN_WRITE_GIVE_UP_SEC, or at once for any other error (nothing written).
+        `should_cancel()` is asked between attempts (the first attempt is always made): True
+        raises WriteCancelled, nothing written - a Cancel during a long lock takes effect at once."""
         if not items:
             return []
         deadline = time.monotonic() + SCAN_WRITE_GIVE_UP_SEC
@@ -655,6 +662,8 @@ class LibraryStore:
                     for row in rows:          # the cached list only after the commit held
                         self._cache_upsert(row)
                     return [row["id"] for row in rows]
+            if should_cancel is not None and should_cancel():
+                raise WriteCancelled("cancelled while the library file was locked")
             time.sleep(SCAN_WRITE_PAUSE_SEC)   # lock released: the window can read meanwhile
 
     def is_empty(self) -> bool:

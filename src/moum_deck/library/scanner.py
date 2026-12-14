@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..audio.decode import SUPPORTED_EXTENSIONS
-from .db import LibraryStore, _is_locked
+from .db import LibraryStore, WriteCancelled, _is_locked
 from .models import Track
 from .paths import track_file_path
 from .tags import TAG_SCHEMA_VERSION, read_tags as _read_tags
@@ -28,6 +28,9 @@ class ScanResult:
     skipped_unsupported: list[Path] = field(default_factory=list)
     failed: list[tuple[Path, str]] = field(default_factory=list)
     cancelled: bool = False
+    # files left for the next scan because another app kept the library file locked too long
+    # (the scan stops writing after the first batch that could not wait it out)
+    deferred: list[Path] = field(default_factory=list)
 
 
 def needs_retag(store: LibraryStore) -> bool:
@@ -221,23 +224,49 @@ SCAN_BATCH_FILES = 50
 SCAN_BATCH_SEC = 0.5
 
 
-def _write_batch(store: LibraryStore, pending: list, result: "ScanResult"):
-    """Write a scan batch in one transaction. A file that cannot be written (a bad value) must
-    not cost the others theirs: then each is written on its own and only that one fails."""
+def _write_batch(store: LibraryStore, pending: list, result: "ScanResult", should_cancel=None) -> bool:
+    """Write a scan batch in one transaction; False when the library file stayed locked (the
+    batch is in `result.deferred`) or a Cancel came while waiting for it (`result.cancelled`,
+    the batch is read again next time). A file that cannot be written (a bad value) must not
+    cost the others theirs: then each is written on its own and only that one fails."""
     try:
-        store.write_scanned([(track, mtime) for _path, track, mtime in pending])
+        store.write_scanned([(track, mtime) for _path, track, mtime in pending], should_cancel)
         result.added_or_updated.extend(path for path, _t, _m in pending)
-        return
+        return True
+    except WriteCancelled:
+        result.cancelled = True
+        return False
     except Exception as exc:  # noqa: BLE001 - sorted out file by file below
         if _is_locked(exc):
-            result.failed.extend((path, str(exc)) for path, _t, _m in pending)
-            return                     # the file stayed locked: the next scan reads them again
-    for path, track, mtime in pending:
+            logger.warning("library file locked for too long; %d file(s) left for the next scan", len(pending))
+            result.deferred.extend(path for path, _t, _m in pending)
+            return False
+    for i, (path, track, mtime) in enumerate(pending):
         try:
-            store.write_scanned([(track, mtime)])
+            store.write_scanned([(track, mtime)], should_cancel)
             result.added_or_updated.append(path)
+        except WriteCancelled:
+            result.cancelled = True
+            return False
         except Exception as exc:  # noqa: BLE001 - one bad file must not abort the scan
+            if _is_locked(exc):
+                result.deferred.extend(p for p, _t, _m in pending[i:])
+                return False
             result.failed.append((path, str(exc)))
+    return True
+
+
+def _still_to_read(paths: list[Path], store_root: Path | None, known_mtimes: dict) -> list[Path]:
+    """The files of `paths` a scan would read (new or changed), without reading them."""
+    out = []
+    for path in paths:
+        try:
+            rel_path = str(path.relative_to(store_root)) if store_root is not None else str(path)
+            if known_mtimes.get(rel_path) != path.stat().st_mtime:
+                out.append(path)
+        except (OSError, ValueError):
+            out.append(path)
+    return out
 
 
 def scan_folder(store: LibraryStore, root: Path, store_root: Path | None,
@@ -289,10 +318,10 @@ def scan_folder(store: LibraryStore, root: Path, store_root: Path | None,
     pending: list[tuple[Path, Track, float]] = []
     pending_since = 0.0
 
-    def flush():
-        if pending:
-            _write_batch(store, pending, result)
-            pending.clear()
+    def flush() -> bool:
+        ok = _write_batch(store, pending, result, should_cancel) if pending else True
+        pending.clear()
+        return ok
 
     for done, path in enumerate(supported, start=1):
         if should_cancel is not None and should_cancel():
@@ -313,12 +342,19 @@ def scan_folder(store: LibraryStore, root: Path, store_root: Path | None,
             result.failed.append((path, str(exc)))
         if pending and (len(pending) >= SCAN_BATCH_FILES
                         or time.monotonic() - pending_since >= SCAN_BATCH_SEC):
-            flush()
+            if not flush():
+                if not result.cancelled:   # locked too long: the rest waits for the next scan
+                    result.deferred.extend(_still_to_read(supported[done:], store_root, known_mtimes))
+                break
         if progress is not None:
             progress(done, total, path.name)
-    flush()                    # also after a cancel: the tags already read are kept
+    else:
+        flush()
+    if result.cancelled and pending:
+        flush()                # the tags already read are kept (one attempt, no wait)
 
-    if fresh_store and not result.cancelled and result.added_or_updated:   # an empty store needs no mark
+    # an empty store needs no mark; after a long lock the mark is not worth another wait
+    if fresh_store and not result.cancelled and not result.deferred and result.added_or_updated:
         try:
             store.set_meta(_META_KEY, str(TAG_SCHEMA_VERSION))
         except Exception as exc:  # noqa: BLE001 - only spares a later retag pass; never fails the scan
