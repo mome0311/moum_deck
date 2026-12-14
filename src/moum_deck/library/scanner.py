@@ -12,7 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..audio.decode import SUPPORTED_EXTENSIONS
-from .db import LibraryStore
+from .db import LibraryStore, _is_locked
+from .models import Track
 from .paths import track_file_path
 from .tags import TAG_SCHEMA_VERSION, read_tags as _read_tags
 
@@ -214,6 +215,31 @@ def _is_junction(entry: os.DirEntry) -> bool:
         return False
 
 
+# a scan writes the tracks it read in batches: one transaction per SCAN_BATCH_FILES files, or
+# sooner once the first unwritten one waited SCAN_BATCH_SEC (the library view shows them soon)
+SCAN_BATCH_FILES = 50
+SCAN_BATCH_SEC = 0.5
+
+
+def _write_batch(store: LibraryStore, pending: list, result: "ScanResult"):
+    """Write a scan batch in one transaction. A file that cannot be written (a bad value) must
+    not cost the others theirs: then each is written on its own and only that one fails."""
+    try:
+        store.write_scanned([(track, mtime) for _path, track, mtime in pending])
+        result.added_or_updated.extend(path for path, _t, _m in pending)
+        return
+    except Exception as exc:  # noqa: BLE001 - sorted out file by file below
+        if _is_locked(exc):
+            result.failed.extend((path, str(exc)) for path, _t, _m in pending)
+            return                     # the file stayed locked: the next scan reads them again
+    for path, track, mtime in pending:
+        try:
+            store.write_scanned([(track, mtime)])
+            result.added_or_updated.append(path)
+        except Exception as exc:  # noqa: BLE001 - one bad file must not abort the scan
+            result.failed.append((path, str(exc)))
+
+
 def scan_folder(store: LibraryStore, root: Path, store_root: Path | None,
                 progress: Callable[[int, int, str], None] | None = None,
                 should_cancel: Callable[[], bool] | None = None,
@@ -259,6 +285,15 @@ def scan_folder(store: LibraryStore, root: Path, store_root: Path | None,
     if progress is not None:
         progress(0, total, "")
 
+    # tags read but not written yet: written together (one commit per batch, not two per file)
+    pending: list[tuple[Path, Track, float]] = []
+    pending_since = 0.0
+
+    def flush():
+        if pending:
+            _write_batch(store, pending, result)
+            pending.clear()
+
     for done, path in enumerate(supported, start=1):
         if should_cancel is not None and should_cancel():
             result.cancelled = True
@@ -269,17 +304,24 @@ def scan_folder(store: LibraryStore, root: Path, store_root: Path | None,
             if known_mtimes.get(rel_path) != mtime:
                 track = _read_tags(path)
                 track.rel_path = rel_path
-                store.upsert_track(track)
-                store.set_scan_mtime(rel_path, mtime)
-                result.added_or_updated.append(path)
+                if not pending:
+                    pending_since = time.monotonic()
+                pending.append((path, track, mtime))
                 if yield_sec:
                     time.sleep(yield_sec)
         except Exception as exc:  # noqa: BLE001 - one bad file must not abort the scan
             result.failed.append((path, str(exc)))
+        if pending and (len(pending) >= SCAN_BATCH_FILES
+                        or time.monotonic() - pending_since >= SCAN_BATCH_SEC):
+            flush()
         if progress is not None:
             progress(done, total, path.name)
+    flush()                    # also after a cancel: the tags already read are kept
 
-    if fresh_store and not result.cancelled:
-        store.set_meta(_META_KEY, str(TAG_SCHEMA_VERSION))
+    if fresh_store and not result.cancelled and result.added_or_updated:   # an empty store needs no mark
+        try:
+            store.set_meta(_META_KEY, str(TAG_SCHEMA_VERSION))
+        except Exception as exc:  # noqa: BLE001 - only spares a later retag pass; never fails the scan
+            logger.info("could not record the tag reader version after the scan: %s", exc)
 
     return result

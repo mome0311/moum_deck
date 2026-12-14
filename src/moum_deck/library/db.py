@@ -39,6 +39,11 @@ SCHEMA_VERSION = 1
 # The same 5 s the connection always had (sqlite3.connect(timeout=5.0)); named so the
 # data_version poll can restore it after its own no-wait read.
 BUSY_TIMEOUT_MS = 5000
+# a folder scan's batch write (write_scanned) waits for a file locked by another app in short
+# attempts, releasing the connection lock in between so the window's reads are not held up
+SCAN_WRITE_WAIT_MS = 100
+SCAN_WRITE_PAUSE_SEC = 0.05
+SCAN_WRITE_GIVE_UP_SEC = 60.0
 # wal_checkpoint(TRUNCATE) on close waits at most this long for another process's readers
 # (moum player) - quitting must not hang; an unfinished checkpoint loses nothing (the -wal
 # file keeps the changes and the next connection to close checkpoints them).
@@ -569,37 +574,88 @@ class LibraryStore:
     def upsert_track(self, track: Track, release_tags: bool = True) -> int:
         """`release_tags=False`: a source that does not know album_artist / label / catalog_no
         (iTunes) - the columns get their default on INSERT but an existing row keeps its values."""
+        with self._cursor() as cur:
+            cur.execute(*self._upsert_statement(track, release_tags))
+            row = cur.execute("SELECT * FROM tracks WHERE rel_path = ?", (track.rel_path,)).fetchone()
+            self._cache_upsert(row)
+            return row["id"]
+
+    def _upsert_statement(self, track: Track, release_tags: bool = True) -> tuple[str, tuple]:
+        """The INSERT ... ON CONFLICT statement and its values for one track (upsert_track)."""
         release = self.has_release_columns
         extra_cols = "".join(f", {c}" for c in RELEASE_COLUMNS) if release else ""
         extra_set = ("".join(f", {c}=excluded.{c}" for c in RELEASE_COLUMNS)
                      if release and release_tags else "")
         extra_vals = tuple(getattr(track, c) or "" for c in RELEASE_COLUMNS) if release else ()
-        with self._cursor() as cur:
-            cur.execute(
-                f"""INSERT INTO tracks (rel_path, title, artist, album, genre, year,
-                        duration_sec, bpm, musical_key, rating, comment, added_at,
-                        file_format, bitrate, has_artwork, track_number, disc_number, file_added_at{extra_cols})
-                   VALUES ({",".join("?" * (18 + len(extra_vals)))})
-                   ON CONFLICT(rel_path) DO UPDATE SET
-                        title=excluded.title, artist=excluded.artist, album=excluded.album,
-                        genre=excluded.genre, year=excluded.year,
-                        duration_sec=excluded.duration_sec,
-                        bpm=COALESCE(excluded.bpm, tracks.bpm),
-                        musical_key=COALESCE(NULLIF(excluded.musical_key, ''), tracks.musical_key),
-                        file_format=excluded.file_format,
-                        bitrate=excluded.bitrate, has_artwork=excluded.has_artwork,
-                        track_number=excluded.track_number, disc_number=excluded.disc_number,
-                        file_added_at=COALESCE(NULLIF(tracks.file_added_at, ''), excluded.file_added_at){extra_set}
-                   """,
-                (track.rel_path, track.title, track.artist, track.album, track.genre,
-                 track.year, track.duration_sec, track.bpm, track.musical_key,
-                 track.rating, track.comment, track.added_at or _now(),
-                 track.file_format, track.bitrate, int(track.has_artwork),
-                 track.track_number, track.disc_number, track.file_added_at or None) + extra_vals,
-            )
-            row = cur.execute("SELECT * FROM tracks WHERE rel_path = ?", (track.rel_path,)).fetchone()
-            self._cache_upsert(row)
-            return row["id"]
+        sql = f"""INSERT INTO tracks (rel_path, title, artist, album, genre, year,
+                    duration_sec, bpm, musical_key, rating, comment, added_at,
+                    file_format, bitrate, has_artwork, track_number, disc_number, file_added_at{extra_cols})
+               VALUES ({",".join("?" * (18 + len(extra_vals)))})
+               ON CONFLICT(rel_path) DO UPDATE SET
+                    title=excluded.title, artist=excluded.artist, album=excluded.album,
+                    genre=excluded.genre, year=excluded.year,
+                    duration_sec=excluded.duration_sec,
+                    bpm=COALESCE(excluded.bpm, tracks.bpm),
+                    musical_key=COALESCE(NULLIF(excluded.musical_key, ''), tracks.musical_key),
+                    file_format=excluded.file_format,
+                    bitrate=excluded.bitrate, has_artwork=excluded.has_artwork,
+                    track_number=excluded.track_number, disc_number=excluded.disc_number,
+                    file_added_at=COALESCE(NULLIF(tracks.file_added_at, ''), excluded.file_added_at){extra_set}
+               """
+        params = (track.rel_path, track.title, track.artist, track.album, track.genre,
+                  track.year, track.duration_sec, track.bpm, track.musical_key,
+                  track.rating, track.comment, track.added_at or _now(),
+                  track.file_format, track.bitrate, int(track.has_artwork),
+                  track.track_number, track.disc_number, track.file_added_at or None) + extra_vals
+        return sql, params
+
+    def write_scanned(self, items: list[tuple[Track, float]]) -> list[int]:
+        """The tracks a folder scan read, with each file's mtime: written in ONE transaction
+        (one commit for the whole batch instead of two per file). Row ids in `items` order.
+
+        A file locked by another app (moum player writing) is waited for in short attempts
+        with the connection lock released in between, so the window's reads of this store are
+        never held up behind the scan's wait (they would freeze for the whole busy timeout).
+        Raises after SCAN_WRITE_GIVE_UP_SEC, or at once for any other error (nothing written)."""
+        if not items:
+            return []
+        deadline = time.monotonic() + SCAN_WRITE_GIVE_UP_SEC
+        while True:
+            with self._lock:
+                rows = None
+                try:
+                    self._conn.execute(f"PRAGMA busy_timeout = {SCAN_WRITE_WAIT_MS}")
+                    cur = self._conn.cursor()
+                    try:
+                        rows = []
+                        for track, mtime in items:
+                            cur.execute(*self._upsert_statement(track))
+                            cur.execute(
+                                "INSERT INTO scan_state (rel_path, mtime) VALUES (?, ?) "
+                                "ON CONFLICT(rel_path) DO UPDATE SET mtime=excluded.mtime",
+                                (track.rel_path, mtime))
+                            rows.append(cur.execute("SELECT * FROM tracks WHERE rel_path = ?",
+                                                    (track.rel_path,)).fetchone())
+                        self._conn.commit()
+                    except BaseException:
+                        rows = None
+                        self._conn.rollback()
+                        raise
+                    finally:
+                        cur.close()
+                except sqlite3.OperationalError as exc:
+                    if not _is_locked(exc) or time.monotonic() >= deadline:
+                        raise
+                finally:
+                    try:
+                        self._conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+                    except sqlite3.Error:
+                        pass
+                if rows is not None:
+                    for row in rows:          # the cached list only after the commit held
+                        self._cache_upsert(row)
+                    return [row["id"] for row in rows]
+            time.sleep(SCAN_WRITE_PAUSE_SEC)   # lock released: the window can read meanwhile
 
     def is_empty(self) -> bool:
         return not self._query("SELECT 1 FROM tracks LIMIT 1")
