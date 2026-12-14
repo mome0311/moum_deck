@@ -250,6 +250,26 @@ def test_a_broken_saved_midi_mapping_is_reported_not_raised(monkeypatch, mixer):
     assert mgr.label_for_slot("slot1") == "Controller B"   # the other device still gets a slot
 
 
+def test_a_mapping_error_goes_away_once_the_mapping_reads_or_is_removed(monkeypatch, mixer):
+    monkeypatch.setattr(GenericMidiDriver, "list_ports", staticmethod(lambda: []))
+    monkeypatch.setattr(S2Mk3Driver, "find_device_path", staticmethod(lambda: None))
+    monkeypatch.setattr(manager_module, "find_device_path", lambda mapping: None)   # not plugged in
+    mgr = _manager(mixer)
+    broken = {"name": "x", "bindings": {"1:SYNC": {"bogus": 1}}}
+    mgr.settings.custom_hid_mappings["hid:1:1"] = dict(broken)
+    mgr.settings.custom_hid_mappings["hid:2:2"] = dict(broken)
+    mgr.open_errors["hid:9:9"] = "device busy"           # not a mapping error: left alone
+    mgr._check_devices()
+    assert {"hid:1:1", "hid:2:2"} <= set(mgr.open_errors)
+
+    mgr.settings.custom_hid_mappings["hid:1:1"] = HidMapping(name="fixed").to_dict()   # reads again
+    del mgr.settings.custom_hid_mappings["hid:2:2"]                                     # removed
+    mgr._check_devices()
+    assert "hid:1:1" not in mgr.open_errors
+    assert "hid:2:2" not in mgr.open_errors
+    assert mgr.open_errors["hid:9:9"] == "device busy"
+
+
 def test_the_poll_thread_survives_a_failing_scan(monkeypatch, mixer):
     monkeypatch.setattr(manager_module, "POLL_INTERVAL_SEC", 0.0)
     mgr = _manager(mixer)

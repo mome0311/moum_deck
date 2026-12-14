@@ -36,6 +36,8 @@ LED_REFRESH_INTERVAL_SEC = 0.04  # ~25 Hz: level meters on the controller need t
 SLOTS = ["slot1", "slot2"]
 DECK_PAIRS: dict[str, tuple[str, str]] = {"slot1": ("1", "2"), "slot2": ("3", "4")}
 S2MK3_CONTROLLER_ID = "hid:s2mk3"
+# open_errors text of a saved mapping that does not load (cleared once it loads again)
+MAPPING_ERROR_PREFIX = "saved mapping could not be read: "
 
 
 @dataclass
@@ -257,6 +259,7 @@ class ControllerManager:
         s2_path = S2Mk3Driver.find_device_path()
         if s2_path is not None:
             present[S2MK3_CONTROLLER_ID] = ("s2mk3", "Traktor Kontrol S2 MK3", s2_path)
+        unreadable: set[str] = set()
         for cid, mapping_dict in list(self.settings.custom_hid_mappings.items()):
             if cid == S2MK3_CONTROLLER_ID:
                 continue
@@ -264,11 +267,17 @@ class ControllerManager:
                 mapping = HidMapping.from_dict(mapping_dict)
                 path = find_device_path(mapping)
             except Exception as exc:  # noqa: BLE001 - a broken saved mapping: skip that device, scan the rest
-                self.open_errors[cid] = f"saved mapping could not be read: {exc}"
+                self.open_errors[cid] = f"{MAPPING_ERROR_PREFIX}{exc}"
                 self._scan_errors.error(f"saved mapping of {cid}", exc)
+                unreadable.add(cid)
                 continue
             if path is not None:
                 present[cid] = ("hid", mapping.name, path)
+        # a mapping that reads again (or was removed) takes its error with it, even when the
+        # device is not plugged in (then _setup_locked never runs to clear it)
+        for cid in [c for c, why in self.open_errors.items()
+                    if why.startswith(MAPPING_ERROR_PREFIX) and c not in unreadable]:
+            self.open_errors.pop(cid, None)
         detected = {cid: (kind, label) for cid, (kind, label, _p) in present.items()}
         present = {cid: v for cid, v in present.items() if self.device_enabled(cid, v[0], v[1])}
 
