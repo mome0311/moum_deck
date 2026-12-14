@@ -123,14 +123,20 @@ def write_pth(python_dir: Path) -> None:
 
 
 def filtered_requirements(cfg: dict, out: Path) -> Path:
+    """The requirements file without [dependencies] exclude, and with [dependencies] swap
+    applied (another distribution of the same version, e.g. a smaller part of a package)."""
     deps = cfg.get("dependencies", {})
     exclude = {e.lower() for e in deps.get("exclude", [])}
+    swap = {k.lower(): v for k, v in deps.get("swap", {}).items()}
     src = ROOT / deps.get("requirements", "requirements.txt")
     kept = []
     for line in src.read_text(encoding="utf-8").splitlines():
-        name = re.split(r"[\s=<>!~;\[#]", line.strip(), maxsplit=1)[0].lower()
-        if name and name in exclude:
+        stripped = line.strip()
+        name = re.split(r"[\s=<>!~;\[#]", stripped, maxsplit=1)[0]
+        if name and name.lower() in exclude:
             continue
+        if name and name.lower() in swap:
+            line = swap[name.lower()] + stripped[len(name):]
         kept.append(line)
     out.write_text("\n".join(kept) + "\n", encoding="utf-8")
     return out
@@ -140,6 +146,18 @@ def install_dependencies(cfg: dict, site_packages: Path, work: Path) -> None:
     req = filtered_requirements(cfg, work / "requirements-installer.txt")
     subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
                     "--only-binary=:all:", "--target", str(site_packages), "-r", str(req)], check=True)
+
+
+def smoke_test(cfg: dict, python_dir: Path) -> None:
+    """Import [smoke] imports with the bundled Python, the way the installed app finds them."""
+    modules = cfg.get("smoke", {}).get("imports", [])
+    if not modules:
+        return
+    code = "import importlib\nfor m in %r:\n    importlib.import_module(m)\nprint('smoke ok:', len(%r), 'modules')" % (
+        modules, modules)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    subprocess.run([str(python_dir / "python.exe"), "-c", code], check=True, env=env, cwd=python_dir.parent)
 
 
 def copy_packages(cfg: dict, app_dir: Path) -> None:
@@ -274,6 +292,8 @@ def build(cfg: dict, version: str, stage_only: bool, skip_deps: bool,
     if not skip_deps:
         install_dependencies(cfg, site_packages, work)
     copy_packages(cfg, app_dir)
+    if not skip_deps:
+        smoke_test(cfg, python_dir)
     if not skip_deps:   # the build Python is the bundled one's X.Y, so its .pyc files are valid there
         subprocess.run([sys.executable, "-m", "compileall", "-q", "-j", "0", str(app_dir), str(site_packages)],
                        check=False)

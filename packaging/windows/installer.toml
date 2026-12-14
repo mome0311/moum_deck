@@ -37,6 +37,21 @@ sha256 = ""
 requirements = "requirements.txt"
 # test-only packages that the installed app never needs
 exclude = ["pytest", "pytest-qt"]
+# Install another distribution in place of one (same version spec). PySide6 is
+# PySide6_Essentials (QtCore, QtGui, QtWidgets, QtSvg, ...) plus PySide6_Addons (WebEngine,
+# 3D, Multimedia, ...); the app only uses QtCore / QtGui / QtWidgets, and Addons would make
+# the installer about three times larger.
+swap = { "PySide6" = "PySide6_Essentials" }
+
+# After installing, the build imports these with the bundled Python (fails the build if one
+# does not import), so a missing DLL or package shows up here and not on a user's PC.
+[smoke]
+imports = [
+  "numpy", "scipy.signal", "sounddevice", "soundfile", "mutagen", "mido", "rtmidi",
+  "psutil", "PySide6.QtWidgets", "PySide6.QtSvg",
+  "moum_deck.controllers.hid_monitor",   # imports hid with the bundled hidapi.dll
+  "moum_deck.ui.main_window",
+]
 
 # Folders copied into <install dir>\app (put on the bundled Python's path).
 [[packages]]

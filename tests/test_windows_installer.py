@@ -61,7 +61,9 @@ def test_test_only_packages_stay_out_of_the_installer(tmp_path):
     names = {line.split("==")[0].split(";")[0].strip().lower() for line in text.splitlines()
              if line.strip() and not line.lstrip().startswith("#")}
     assert "pytest" not in names and "pytest-qt" not in names
-    assert {"pyside6", "numpy", "python-rtmidi"} <= names
+    assert {"pyside6_essentials", "numpy", "python-rtmidi"} <= names
+    assert "pyside6" not in names                # Addons (WebEngine, 3D, ...) stay out
+    assert 'PySide6_Essentials==6.11.2; sys_platform != "darwin"' in text   # same version and marker
 
 
 def test_staging_puts_the_app_on_the_bundled_pythons_path(tmp_path):
