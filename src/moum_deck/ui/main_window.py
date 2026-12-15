@@ -2247,8 +2247,15 @@ class MainWindow(QMainWindow):
             else:
                 if not cancelled and scan_source is not None:
                     self._deferred_scan_retried.discard(scan_source)   # done: a later lock gets a retry again
-                self.statusBar().showMessage(
-                    tr("Scan cancelled: {n} added/updated", n=n) if cancelled else tr("Scan finished: {n} added/updated", n=n), 6000)
+                message = (tr("Scan cancelled: {n} added/updated", n=n) if cancelled
+                           else tr("Scan finished: {n} added/updated", n=n))
+                skipped = len(getattr(result, "skipped_original", []) or [])
+                if skipped:
+                    # the user's own folder may be called _Original: say that it was left out
+                    message += tr(" - skipped {k} _original folder(s) (moum player's spare copies)", k=skipped)
+                self.statusBar().showMessage(message, 8000)
+                if not cancelled:
+                    self._offer_original_cleanup()
         elif kind in ("retag", "rescan"):
             n = result.updated
             self.statusBar().showMessage(
@@ -2854,6 +2861,38 @@ class MainWindow(QMainWindow):
             tr('"{name}" comes from moum player - edit it there, or duplicate it to edit a copy here.',
                name=playlist.name), 6000)
         return True
+
+    def _offer_original_cleanup(self):
+        """Tracks listed from moum player's "_original" folders by scans before they were left
+        out: ask once whether to take them out of the library (default: keep them)."""
+        from ..library.scanner import in_original_folder
+
+        if self.settings.original_cleanup_asked:
+            return
+        store = self.library.stores["local"][0]
+        try:
+            found = [t for t in store.all_tracks() if in_original_folder(t.rel_path)]
+        except Exception:  # noqa: BLE001 - a closed / unreadable store: ask another time
+            logger.debug("original-folder check skipped", exc_info=True)
+            return
+        if not found:
+            return
+        self.settings.original_cleanup_asked = True
+        self._save_settings_safely()
+        answer = QMessageBox.question(
+            self, tr("Tracks in _original folders"),
+            tr("{n} track(s) in the library are in \"_original\" folders - the spare copies moum player "
+               "keeps next to your music. Scans now leave these folders out.\n\n"
+               "Take them out of the library? Their hot cues, loops, beat grid and play history in "
+               "moum deck go with them, and they leave your playlists. The music files are not touched.",
+               n=len(found)),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        for t in found:
+            store.delete_track(t.id)
+        self._refresh_library_view_keep_scroll()
+        self.statusBar().showMessage(tr("Took {n} track(s) in _original folders out of the library", n=len(found)), 6000)
 
     def _on_rename_playlist_requested(self, playlist_id, name: str):
         if self._is_player_playlist(playlist_id):

@@ -437,4 +437,16 @@ JA_LIBRARY = {
     "{name} (copy)": "{name}（コピー）",
     "FROM MOUM PLAYER": "MOUM PLAYER から",
     "Duplicate to edit": "複製して編集",
+    " - skipped {k} _original folder(s) (moum player's spare copies)":
+        "（_original フォルダーを {k} 件飛ばしました。moum player の元ファイルの置き場所です）",
+    "Tracks in _original folders": "_original フォルダー内の曲",
+    ('{n} track(s) in the library are in "_original" folders - the spare copies moum player '
+     'keeps next to your music. Scans now leave these folders out.\n\n'
+     'Take them out of the library? Their hot cues, loops, beat grid and play history in '
+     'moum deck go with them, and they leave your playlists. The music files are not touched.'):
+        ('ライブラリに「_original」フォルダー内の曲が {n} 曲あります。moum player が音楽ファイルの隣に残す元のファイルです。'
+         'これからのスキャンでは、このフォルダーは読みません。\n\n'
+         'ライブラリから外しますか？外すと、moum deck に保存したその曲のホットキュー・ループ・ビートグリッド・再生履歴も消え、'
+         'プレイリストからも外れます。音楽ファイルそのものは消しません。'),
+    "Took {n} track(s) in _original folders out of the library": "_original フォルダー内の {n} 曲をライブラリから外しました",
 }

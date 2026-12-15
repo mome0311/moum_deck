@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -31,6 +32,8 @@ class ScanResult:
     # files left for the next scan because another app kept the library file locked too long
     # (the scan stops writing after the first batch that could not wait it out)
     deferred: list[Path] = field(default_factory=list)
+    # moum player's "_original" folders (its spare copies) the scan did not go into
+    skipped_original: list[Path] = field(default_factory=list)
 
 
 def needs_retag(store: LibraryStore) -> bool:
@@ -181,6 +184,13 @@ _SKIP_DIRS = {"$recycle.bin", "system volume information", ".trashes", ".spotlig
               # moum player keeps its spare copies of files in "_original" folders next to the
               # music (its request S1 / D-7): scanning them would list every such song twice
               "_original"}
+ORIGINAL_DIR = "_original"
+
+
+def in_original_folder(rel_path: str) -> bool:
+    """The file sits inside one of moum player's "_original" folders (any level)."""
+    parts = re.split(r"[\\/]", rel_path or "")[:-1]
+    return any(part.lower() == ORIGINAL_DIR for part in parts)
 
 
 def is_junk_file(name: str) -> bool:
@@ -189,10 +199,11 @@ def is_junk_file(name: str) -> bool:
     return name.startswith("._")
 
 
-def iter_files(root: Path):
+def iter_files(root: Path, skipped_original: list | None = None):
     """Every file under `root` (files only), without following symlinks / junctions - a link
     pointing back up the tree must not loop - and without descending into recycle-bin / system
-    folders. Unreadable folders are skipped silently."""
+    folders. Unreadable folders are skipped silently. `skipped_original`: gets every
+    "_original" folder that was left out."""
     stack = [str(root)]
     while stack:
         current = stack.pop()
@@ -207,6 +218,8 @@ def iter_files(root: Path):
                     if (entry.name.lower() not in _SKIP_DIRS and not entry.is_symlink()
                             and not _is_junction(entry)):
                         stack.append(entry.path)
+                    elif skipped_original is not None and entry.name.lower() == ORIGINAL_DIR:
+                        skipped_original.append(Path(entry.path))
                 elif entry.is_file(follow_symlinks=True):     # a symlink to a single file is fine
                     yield Path(entry.path)
             except OSError:
@@ -304,7 +317,7 @@ def scan_folder(store: LibraryStore, root: Path, store_root: Path | None,
 
     # Pass 1: count (cheap - no tag reads) so the UI can show a determinate gauge.
     supported: list[Path] = []
-    for path in iter_files(root):
+    for path in iter_files(root, result.skipped_original):
         if should_cancel is not None and should_cancel():
             result.cancelled = True
             return result

@@ -248,6 +248,9 @@ class AppSettings:
     # before this key existed counts as done when it already has audio / controller /
     # library configuration, so existing users are not forced through the guide.
     onboarding_done: bool = False
+    # asked once whether to take out of the library the tracks a scan had listed from moum
+    # player's "_original" folders before scans left them out (any answer: not asked again)
+    original_cleanup_asked: bool = False
     # Folder "● Rec" saves the master recording to (Settings > Recording). Empty = the
     # default, default_recording_dir(): <Music>/moum deck recordings.
     recording_dir: str = ""
@@ -341,6 +344,7 @@ class AppSettings:
             onboarding_done=(bool(data["onboarding_done"]) if "onboarding_done" in data else bool(
                 any(c.audio_device_name for c in controllers) or data.get("custom_midi_mappings")
                 or data.get("custom_hid_mappings") or data.get("library_folders"))),
+            original_cleanup_asked=bool(data.get("original_cleanup_asked", False)),
             recording_dir=_as_str(data.get("recording_dir")),
             mix_video=MixVideoOptions.from_dict(data.get("mix_video")),
             pad_colors=pad_colors.sanitize(data.get("pad_colors")),
@@ -405,6 +409,7 @@ class AppSettings:
             "library_sort_desc": self.library_sort_desc,
             "device_enabled": self.device_enabled,
             "onboarding_done": self.onboarding_done,
+            "original_cleanup_asked": bool(self.original_cleanup_asked),
             "recording_dir": self.recording_dir,
             "mix_video": self.mix_video.to_dict(),
             "pad_colors": pad_colors.sanitize(self.pad_colors),
