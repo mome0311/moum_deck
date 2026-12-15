@@ -34,7 +34,7 @@ from .widgets import (
 
 VARIANTS = ("column", "column_compact", "row", "row_compact")
 # (min width, min height) per variant - below the design sizes, so smaller screens fit
-MIN_SIZE = {"column": (420, 276), "column_compact": (360, 168), "row": (820, 230), "row_compact": (780, 104)}
+MIN_SIZE = {"column": (420, 276), "column_compact": (360, 168), "row": (700, 196), "row_compact": (700, 96)}
 
 
 def format_time(seconds: float) -> str:
@@ -452,18 +452,14 @@ class DeckWidget(QWidget):
             self._apply_density_compact()
             return
         if self.variant == "row_compact":
-            d = max(30, min(46, (self.height() - 12 - 4) // 2))      # both circles stay inside the card
-            if d != self._density:
-                self._density = d
-                self.cue_button.set_diameter(d, 11, d)
-                self.play_button.set_diameter(d, 11, d)
+            self._apply_density_row_compact()
             return
         if self.variant not in ("column", "row"):
             return
         w, h = self.width(), self.height()
         narrow = w < (600 if self.variant == "column" else 1150)
         tight = w < (520 if self.variant == "column" else 1000)
-        short = self.variant == "column" and h < 420
+        short = h < 420 if self.variant == "column" else h < 236
         tiny = self.variant == "column" and h < 330      # 1366x768 screens: library keeps more rows
         row_d = max(44, min(88, (h - 84) // 2)) if self.variant == "row" else 0
         state = (narrow, tight, short, tiny, row_d)
@@ -483,7 +479,9 @@ class DeckWidget(QWidget):
                 cap.setVisible(not narrow)
         for lbl in (self.loop_status_label, self.beatjump_label):
             if lbl.parent() is not self._stash:
-                lbl.setVisible(not tight)
+                lbl.setVisible(not tight and not (short and self.variant == "row"))
+        if self.variant == "row":
+            self._apply_row(narrow, short)
         pill_pad = 7 if narrow else None
         for b in [*self.toggles, self.loop_in_button, self.loop_out_button, self.loop_half_button,
                   self.loop_double_button]:
@@ -511,6 +509,53 @@ class DeckWidget(QWidget):
             self.remain_label.setFont(theme.font(20 if narrow else 24, 800))
             self.heading.set_px(18 if tiny else 22)
             self.badge.set_size(36 if tiny else 44)
+
+    def _apply_density_row_compact(self):
+        """4-deck rows. Below ~1000 px of width (1366 px screens) the jog wheel, the info column
+        and the gaps shrink so the zoom waveform keeps its width; the pads always fit the row's
+        height (two rows of four)."""
+        h = self.height()
+        d = max(30, min(46, (h - 12 - 4) // 2))      # both circles stay inside the card
+        narrow = self.width() < 1000
+        pad_h = max(24, min(48, (h - 12 - 6) // 2))      # two rows of pads inside the card
+        state = ("row_compact", d, narrow, pad_h)
+        if state == self._density:
+            return
+        self._density = state
+        self.cue_button.set_diameter(d, 11, d)
+        self.play_button.set_diameter(d, 11, d)
+        for pad in self.pad_buttons:
+            pad.setFixedHeight(pad_h)
+        self._row_lay.setContentsMargins(*(10, 6, 10, 6) if narrow else (12, 6, 12, 6))
+        self._row_lay.setSpacing(12 if narrow else 20)
+        self._row_info_w.setFixedWidth(200 if narrow else 220)
+        self.jog_wheel.max_size = 72 if narrow else 104
+        self.jog_wheel.setMinimumWidth(64 if narrow else 96)
+        self.jog_wheel.setMaximumWidth(72 if narrow else 104)
+        self._row_ctl_w.setMinimumWidth(290 if narrow else 330)
+
+    def _apply_row(self, narrow: bool, short: bool):
+        """2-deck rows. Narrow (1366 px screens): smaller jog wheel, info and control columns
+        and gaps, so the zoom waveform keeps its width. Short (below ~236 px of height): smaller
+        badge, title and figures, the loop read-out gives way, so the info column fits."""
+        self._row_lay.setContentsMargins(*(14,) * 4 if (narrow or short) else (20,) * 4)
+        self._row_lay.setSpacing(12 if narrow else 20)
+        self._row_info_w.setFixedWidth(210 if narrow else 234)
+        # (9 px is the layouts' default margin, kept at full size)
+        trim = narrow or short
+        self._row_info.setContentsMargins(*(0, 0, 0, 0) if trim else (9, 9, 9, 9))
+        self._row_ctl.setContentsMargins(*(0, 0, 0, 0) if trim else (9, 9, 9, 9))
+        self.jog_wheel.max_size = 112 if narrow else 232
+        self.jog_wheel.setMinimumWidth(90 if narrow else 120)
+        self.jog_wheel.setMaximumWidth(112 if narrow else 232)
+        self._row_ctl_w.setMinimumWidth(320 if narrow else 340)
+        self._row_info.setSpacing(3 if short else 6)
+        self.badge.set_size(32 if short else 40)
+        self.heading.set_px(18 if short else 22)
+        self.bpm_label.setFont(theme.font(20 if short else 22, 800))
+        self.remain_label.setFont(theme.font(18 if short else 20, 800))
+        for pad in self.pad_buttons:
+            pad.setFixedHeight(34 if short else 40)
 
     def _apply_density_compact(self):
         """4-deck column cards below ~470 px (1366 px screens): the controller line and the key
@@ -700,9 +745,11 @@ class DeckWidget(QWidget):
         lay = QHBoxLayout(body)
         lay.setContentsMargins(20, 20, 20, 20)
         lay.setSpacing(20)
+        self._row_lay = lay
 
         info = QVBoxLayout()
         info.setSpacing(6)
+        self._row_info = info
         info.addLayout(hbox(self.badge, self.ctrl_line_label, None, spacing=10))
         info.addWidget(self.heading)
         bpm_row = QHBoxLayout()
@@ -719,6 +766,7 @@ class DeckWidget(QWidget):
         info_w = QWidget()
         info_w.setFixedWidth(234)
         info_w.setLayout(info)
+        self._row_info_w = info_w
         lay.addWidget(info_w)
         self.jog_wheel.setMinimumWidth(120)
         self.jog_wheel.setMaximumWidth(232)
@@ -731,6 +779,7 @@ class DeckWidget(QWidget):
 
         ctl = QVBoxLayout()
         ctl.setSpacing(10)
+        self._row_ctl = ctl
         tog = QHBoxLayout()
         tog.setSpacing(6)
         for b in self.toggles:
@@ -758,6 +807,7 @@ class DeckWidget(QWidget):
         ctl_w = QWidget()
         ctl_w.setMinimumWidth(340); ctl_w.setMaximumWidth(430)
         ctl_w.setLayout(ctl)
+        self._row_ctl_w = ctl_w
         lay.addWidget(ctl_w)
 
     def _build_row_compact(self, body: QWidget):
@@ -773,6 +823,7 @@ class DeckWidget(QWidget):
         lay = QHBoxLayout(body)
         lay.setContentsMargins(12, 6, 12, 6)
         lay.setSpacing(20)
+        self._row_lay = lay
         info = QVBoxLayout()
         info.setSpacing(1)
         info.addLayout(hbox(self.badge, self.heading, self.sync_tag, spacing=8))
@@ -788,6 +839,7 @@ class DeckWidget(QWidget):
         info_w = QWidget()
         info_w.setFixedWidth(220)
         info_w.setLayout(info)
+        self._row_info_w = info_w
         lay.addWidget(info_w)
         self.jog_wheel.setMinimumWidth(96)
         self.jog_wheel.setMaximumWidth(104)
@@ -812,9 +864,11 @@ class DeckWidget(QWidget):
         grid.addWidget(self.grid_bar, 1)
         self._grid_slot(pads_w, wide=False, height=20, px=10, pad=5)
         grid.addLayout(self._tempo_col(26, False))
+        grid.setContentsMargins(0, 0, 0, 0)       # the pads get the row's whole height
         ctl_w = QWidget()
         ctl_w.setMinimumWidth(330); ctl_w.setMaximumWidth(430)
         ctl_w.setLayout(grid)
+        self._row_ctl_w = ctl_w
         lay.addWidget(ctl_w)
 
     # ---- painting -----------------------------------------------------
