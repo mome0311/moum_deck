@@ -23,6 +23,8 @@ class KeyConfigDialog(QDialog):
         self.table = QTableWidget(len(ALL_TARGETS), 2)
         self.table.setHorizontalHeaderLabels([tr("Action"), tr("Key")])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self.table.setColumnWidth(1, 140)
         self.table.verticalHeader().setVisible(False)
 
         for row, target in enumerate(ALL_TARGETS):
