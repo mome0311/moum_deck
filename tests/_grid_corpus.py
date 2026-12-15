@@ -518,6 +518,29 @@ def boom_bap_noisy_snare(bpm=88.0, seed=81, dur=80.0, bass=False):
     return s.render(), SR, s.truth(f"hip-hop {bpm:g}（ノイズのスネア・ベースなし）", "ブーンバップ")
 
 
+def trap(bpm=80.0, seed=91, dur=80.0):
+    """Trap felt at half time: the snare lands every 2 beats (1.5 s at 80 BPM), a sub kick on 1 and
+    off the beat, 16th hats with rolls. A producer counts it at 80 (not 160): 80 is the answer."""
+    s = Song(dur, bpm, seed, jitter_ms=3.0, start=0.3)
+    N = s.nbeats()
+    k, sn = kick_808(s.rng, 1.0), snare_deep(s.rng, 1.0)
+    for i in range(N):
+        b = s.beat_no(i)
+        if b == 0:
+            s.put(k, s.t_of(i))
+        if b == 2:
+            s.put(k, s.t_of(i, 0.5))
+        if b in (1, 3):
+            s.put(sn, s.t_of(i))
+        for q in range(4):                       # 16th hats (8ths of the 160 count)
+            s.put(hat(s.rng, 0.45 + 0.15 * (q == 0)), s.t_of(i, q / 4))
+        if b == 3:                               # a roll into the next bar
+            for q in (0.75, 0.875):
+                s.put(hat(s.rng, 0.4), s.t_of(i, q))
+    s.chords(0, N, gain=0.03)
+    return s.render(reverb=0.1), SR, s.truth(f"trap {bpm:g}（スネアが2拍ごと・16分ハット）", "トラップ")
+
+
 # Genre cases added for the bar-phase / octave rules (kept apart from TRACKS and CHECK).
 GENRES = [
     lambda: kick_bar_only(),
@@ -542,4 +565,7 @@ GENRES = [
     lambda: boom_bap_noisy_snare(bpm=84.0, seed=82),
     lambda: boom_bap_noisy_snare(bpm=90.0, seed=83),
     lambda: boom_bap_noisy_snare(bpm=86.0, seed=84, bass=True),
+    lambda: trap(),
+    lambda: trap(bpm=82.0, seed=92),
+    lambda: trap(bpm=80.0, seed=94),
 ]
