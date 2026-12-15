@@ -7,6 +7,8 @@ their own minimum size (QSplitter honours the minimum sizes of its children), an
 library has its own minimum (a few rows)."""
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QSplitter, QSplitterHandle, QWidget
@@ -73,6 +75,9 @@ class LibrarySplitter(QSplitter):
         super().__init__(Qt.Vertical, parent)
         self.top_widget, self.library_widget = top, library
         self._weights = default_weights
+        # the default proportion still gives the library at least this much when the decks
+        # can spare it (a callable: the height that shows a few full rows, see MainWindow)
+        self.default_min_library: Callable[[], int] | None = None
         self._wanted: int | None = None
         self._dragging = False
         self._dirty = False
@@ -101,7 +106,10 @@ class LibrarySplitter(QSplitter):
     def default_library_height(self) -> int:
         avail = max(0, self.height() - self.handleWidth())
         a, b = self._weights
-        return round(avail * b / (a + b))
+        share = round(avail * b / (a + b))
+        if self.default_min_library is not None:
+            share = max(share, self.default_min_library())
+        return share
 
     def reset_to_default(self):
         self._wanted = None
