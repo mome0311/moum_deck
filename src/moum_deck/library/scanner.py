@@ -177,7 +177,10 @@ def retag_store(store: LibraryStore, store_root: Path | None,
 # Folders nobody keeps music in, that show up on USB sticks / system drives and hold copies of
 # deleted or system-made audio files (recycle bin, macOS metadata ...).
 _SKIP_DIRS = {"$recycle.bin", "system volume information", ".trashes", ".spotlight-v100", ".fseventsd",
-              "__macosx", ".trash", ".temporaryitems", "found.000"}
+              "__macosx", ".trash", ".temporaryitems", "found.000",
+              # moum player keeps its spare copies of files in "_original" folders next to the
+              # music (its request S1 / D-7): scanning them would list every such song twice
+              "_original"}
 
 
 def is_junk_file(name: str) -> bool:
