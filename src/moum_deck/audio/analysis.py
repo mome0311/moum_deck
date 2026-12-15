@@ -603,18 +603,21 @@ def _structure_features(samples: np.ndarray, samplerate: int) -> _Structure | No
     low = (freqs >= _LOW_BAND[0]) & (freqs <= _LOW_BAND[1])
     mid = (freqs >= 250.0) & (freqs <= 2700.0)
     nf = (len(x) - _ST_F) // _ST_H
-    low_e, mid_e, tot = np.zeros(nf), np.zeros(nf), np.zeros(nf)
+    low_e, tot = np.zeros(nf), np.zeros(nf)
+    mid_b = np.zeros((nf, int(mid.sum())), np.float32)    # per-bin log level of the snare band
     for s in range(0, nf, 4096):
         e = min(nf, s + 4096)
         frames = np.lib.stride_tricks.sliding_window_view(x[s * _ST_H:(e - 1) * _ST_H + _ST_F], _ST_F)[::_ST_H] * win
         sp = np.abs(np.fft.rfft(frames, axis=1)) ** 2
         low_e[s:e] = sp[:, low].sum(axis=1)
-        mid_e[s:e] = np.log1p(1e3 * sp[:, mid]).sum(axis=1)
+        mid_b[s:e] = np.log1p(1e3 * sp[:, mid])
         tot[s:e] = sp.sum(axis=1)
     low_on = np.maximum(np.diff(np.log1p(1e3 * low_e), prepend=0.0), 0.0)
-    mid_on = np.maximum(np.diff(mid_e, prepend=0.0), 0.0)
+    # median over the band's bins of each bin's rise: a snare / clap lifts the whole band, while a
+    # chord change or one ringing note lifts a few bins only
+    mid_on = np.median(np.maximum(np.diff(mid_b, axis=0, prepend=0.0), 0.0), axis=1)
     loud = np.log(tot + 1e-9)
-    del low_e, mid_e, tot
+    del low_e, mid_b, tot
     win2 = np.hanning(_CH_F).astype(np.float32)
     f2 = np.fft.rfftfreq(_CH_F, 1 / rate)
     sel = (f2 >= 65.0) & (f2 <= 2000.0)
@@ -664,7 +667,42 @@ def _window_mean(arr: np.ndarray, rate: float, offset: float, t0: np.ndarray, t1
     return out
 
 
-def _choose_octave(st: _Structure, bpm: float, phase: float) -> tuple[float, float]:
+FAST_STAYS_RANGE = (160.0, 180.0)      # a fast tempo in here that shows fast-grid evidence is kept
+_SIXTEENTHS_MIN = 0.3                  # event weight at 1/4 + 3/4 of a fast beat, relative to that on the beat + half
+_SIXTEENTHS_EACH = 0.05                # ...and each of the two quarters needs this share of all event weight
+_KICK_BEAT_MIN = 0.5                   # a kick position counts when it is this strong against the strongest
+
+
+def _hat_events(samples: np.ndarray, samplerate: int) -> tuple[np.ndarray, np.ndarray]:
+    """Onset events above 150 Hz at full rate (hats, snares, melodic onsets): time and weight."""
+    frame_rate = samplerate / HOP
+    t, w = _pick_events(_norm_novelty(_rest_flux(samples, samplerate), frame_rate), frame_rate, 0.06, 0.25)
+    return t + _REST_OFFSET_SEC if t.size else t, w
+
+
+def _fast_stays(fast: float, ph: float, pf: float, kp: np.ndarray, events) -> bool:
+    """True when the fast grid is the tempo even if the backbeat looks like one in four:
+    the fast beat is 160-180 and either the kick is on two beats two fast beats apart
+    (kick on fast 1 and 3; at the slow tempo that would be a kick on every beat) or the
+    onsets are packed into the quarters of the fast beat (16th hats; at the slow tempo they
+    would be 32nds). events() gives the (times, weights) of the onsets, computed on demand."""
+    if not FAST_STAYS_RANGE[0] <= fast <= FAST_STAYS_RANGE[1]:
+        return False
+    top = float(kp.max())
+    if top > 0 and any(kp[a] >= _KICK_BEAT_MIN * top and kp[a + 2] >= _KICK_BEAT_MIN * top for a in (0, 1)):
+        return True
+    if events is None:
+        return False
+    t, w = events()
+    if t.size < 32:
+        return False
+    h, _ = np.histogram(((t - ph) / pf) % 1.0, bins=8, range=(0.0, 1.0), weights=w)
+    h = h / (h.sum() + 1e-12)
+    quarters, beats = h[2] + h[6], h[0] + h[4]
+    return bool(min(h[2], h[6]) >= _SIXTEENTHS_EACH and quarters >= _SIXTEENTHS_MIN * beats)
+
+
+def _choose_octave(st: _Structure, bpm: float, phase: float, events=None) -> tuple[float, float]:
     """(bpm, phase) after deciding between T and 2T where both are plausible."""
     lo, hi = OCTAVE_RANGE
     if 2 * lo <= bpm < hi:
@@ -688,6 +726,8 @@ def _choose_octave(st: _Structure, bpm: float, phase: float) -> tuple[float, flo
     _, ph, kk, ss = best
     kp = np.array([kk[j::4].mean() for j in range(4)])
     sp = np.array([ss[j::4].mean() for j in range(4)])
+    if _fast_stays(fast, ph, pf, kp, events):
+        return fast, ph % pf
     excess = sp / (sp.mean() + 1e-12) - kp / (kp.mean() + 1e-12)     # snare beyond what the kick explains
     top = int(np.argmax(excess))
     base = float(np.mean([excess[(top + 1) % 4], excess[(top + 3) % 4]]))
@@ -710,11 +750,24 @@ def _corr(a, b) -> float:
     return float(a @ b / (na * nb)) if na > 1e-12 and nb > 1e-12 else 0.0
 
 
-def _bar_phase(st: _Structure, phase: float, period: float) -> int:
-    """Which of the beats phase + k*period (k = 0..3) is beat 1 of the bar."""
+_BAR_T_MIN = 4.0         # a bar position other than the detector's own needs this paired t over the bars
+_PARITY_MIN = 0.3        # beats 1+3 vs 2+4: snare-minus-kick must differ by this much (in mean-normalised units)
+_VOTE_MIN = 0.1          # a 1-vs-3 clue counts when the two beats differ by this share of the clue's mean
+
+
+def _bar_phase(st: _Structure, phase: float, period: float, phi0: int = 0) -> int:
+    """Which of the beats phase + k*period (k = 0..3) is beat 1 of the bar. phi0 is the beat the
+    detector itself took for the first beat (what the analysis answered before bar lines were
+    looked for); it stays the answer unless the track shows another position clearly:
+      * beats 1+3 against 2+4: the pair whose snare-minus-kick (both over their means) is the
+        lower is the pair with beat 1;
+      * beat 1 against 3: where the chord changes, the level jumps up and the kick is stronger (the jump only
+        votes: it shows at section starts, not in every bar).
+        When those clues disagree, phi0 stays;
+      * whatever that picks has to beat phi0 bar by bar (paired t over the bars > 4)."""
     beats = _beats(st, phase, period)
     if len(beats) < 16:
-        return 0
+        return phi0
     kk, ss = _onsets_at(st, beats)
     c0 = _window_mean(st.chroma, st.chroma_rate, st.chroma_offset, beats - 2 * period, beats)
     c1 = _window_mean(st.chroma, st.chroma_rate, st.chroma_offset, beats, beats + 2 * period)
@@ -731,14 +784,57 @@ def _bar_phase(st: _Structure, phase: float, period: float) -> int:
 
     kp, sp, hp, lp = profile(kk), profile(ss), profile(harm), profile(jump)
     kick_varies = np.std(kp) / (kp.mean() + 1e-12) > 0.05
-    scores = []
+
+    # per bar: how well the bar starting at beat 4g+phi fits, for every phi
+    def drum_fit(k4, s4):
+        return max(0.5 * (_corr(k4, tk) * kick_varies + _corr(s4, ts)) for tk, ts in _BAR_PATTERNS)
+
+    h_mu, h_sd = float(harm.mean()), float(harm.std()) + 1e-12
+    nbars = (len(beats) - 3) // 4
+    if nbars < 8:
+        return phi0
+    score = np.zeros((4, nbars))
     for phi in range(4):
-        k_r, s_r = np.roll(kp, -phi), np.roll(sp, -phi)
-        drum = max(0.5 * (_corr(k_r, tk) * kick_varies + _corr(s_r, ts)) for tk, ts in _BAR_PATTERNS)
-        h = (hp[phi] - hp.mean()) / (hp.std() + 1e-12)
-        ld = (lp[phi] - lp.mean()) / (lp.std() + 1e-12)
-        scores.append(drum + 0.5 * h + 0.5 * ld)
-    return int(np.argmax(scores))
+        for g in range(nbars):
+            a = 4 * g + phi
+            score[phi, g] = drum_fit(kk[a:a + 4], ss[a:a + 4]) + 0.5 * (harm[a] - h_mu) / h_sd
+
+    # bars with (nearly) no drums - a beatless intro, a breakdown - say nothing about the bar line
+    act = np.array([kk[4 * g:4 * g + 4].sum() / (kk.mean() + 1e-12) + ss[4 * g:4 * g + 4].sum() / (ss.mean() + 1e-12)
+                    for g in range(nbars)])
+    live = act >= 0.25 * np.median(act)
+    if live.sum() < 8:
+        live[:] = True
+
+    def paired_t(c):
+        d = (score[c] - score[phi0])[live]
+        n = len(d)
+        sd = float(d.std(ddof=1))
+        return float(d.mean()) / (sd / np.sqrt(n) + 1e-12)
+
+    # which pair holds beat 1
+    e = sp / (sp.mean() + 1e-12) - kp / (kp.mean() + 1e-12)
+    odd, even = e[1] + e[3], e[0] + e[2]
+    if abs(odd - even) >= _PARITY_MIN:
+        side = (0, 2) if even < odd else (1, 3)
+    else:
+        side = (0, 1, 2, 3)
+    if len(side) == 2:
+        a, b = side
+        votes = []
+        for prof in (hp, lp, kp):
+            d = (prof[a] - prof[b]) / (abs(prof).mean() + 1e-12)
+            votes.append(0 if abs(d) < _VOTE_MIN else (1 if d > 0 else -1))
+        nz = {v for v in votes if v}
+        if len(nz) == 1:
+            cand = a if nz == {1} else b
+        else:                                  # no clue, or the clues disagree: only the bars can move it
+            cand = max(side, key=lambda c: paired_t(c) if c != phi0 else -1e9)
+    else:
+        cand = max(range(4), key=lambda c: paired_t(c) if c != phi0 else -1e9)
+    if cand != phi0 and paired_t(cand) > _BAR_T_MIN:
+        return cand
+    return phi0
 
 
 def analyse_beat_grid(samples: np.ndarray, samplerate: int) -> BeatGrid:
@@ -750,10 +846,17 @@ def analyse_beat_grid(samples: np.ndarray, samplerate: int) -> BeatGrid:
     st = _structure_features(samples, samplerate)
     if st is None or not (np.any(st.low_on > 0) or np.any(st.mid_on > 0)):
         return grid
-    bpm, phase = _choose_octave(st, grid.bpm, grid.first_beat_sec)
+    cache: list = []
+
+    def events():
+        if not cache:
+            cache.append(_hat_events(samples, samplerate))
+        return cache[0]
+    bpm, phase = _choose_octave(st, grid.bpm, grid.first_beat_sec, events)
     period = 60.0 / bpm
     phase %= period
-    phi = _bar_phase(st, phase, period)
+    phi0 = int(round((grid.first_beat_sec - phase) / period)) % 4     # where the detector put the first beat
+    phi = _bar_phase(st, phase, period, phi0)
     first = (phase + phi * period) % (4 * period)
     return BeatGrid(bpm=round(bpm, 3), first_beat_sec=round(float(first), 4), beat_period_sec=round(period, 6))
 

@@ -367,3 +367,109 @@ CHECK = [
     lambda: live_band(bpm=100.0, seed=44, drift=0.01, jitter_ms=8.0),
     lambda: house(bpm=120.0, seed=45, intro_bars=16, pickup=2),
 ]
+
+
+def kick_bar_only(bpm=120.0, seed=51, dur=80.0):
+    """Only a kick on beat 1 of every bar (plus quiet 8th hats); starts on beat 1."""
+    s = Song(dur, bpm, seed, start=0.3)
+    N = s.nbeats()
+    k = kick_electronic(s.rng)
+    for i in range(N):
+        if s.beat_no(i) == 0:
+            s.put(k, s.t_of(i), human=False)
+        s.put(hat(s.rng, 0.5), s.t_of(i, 0.5), human=False)
+    s.chords(0, N, gain=0.05)
+    return s.render(), SR, s.truth(f"キックだけ {bpm:g}（1拍目始まり）", "キックのみ")
+
+
+def dnb_halftime(bpm=172.0, seed=52, dur=70.0):
+    """Half-time drum & bass: kick on 1, snare on 3, 16th hats (it sounds like 86)."""
+    s = Song(dur, bpm, seed, start=0.1)
+    N = s.nbeats()
+    k, sn = kick_electronic(s.rng, 0.9), snare(s.rng, 1.1)
+    for i in range(N):
+        b = s.beat_no(i)
+        if b == 0:
+            s.put(k, s.t_of(i), human=False)
+        if b == 2:
+            s.put(sn, s.t_of(i), human=False)
+        for f in (0.0, 0.25, 0.5, 0.75):
+            s.put(hat(s.rng, 0.7 if f in (0.0, 0.5) else 0.45), s.t_of(i, f), human=False)
+    s.chords(16, N, gain=0.04)
+    _crash_on_phrases(s, 16, N)
+    return s.render(), SR, s.truth(f"drum & bass {bpm:g}（ハーフタイム）", "ハーフタイム")
+
+
+def kick13_snare3(bpm=164.0, seed=53, dur=70.0):
+    """Kick on 1 and 3, snare on 3, plain 8th hats (a hard / happy hardcore break)."""
+    s = Song(dur, bpm, seed, start=0.2)
+    N = s.nbeats()
+    k, sn = kick_electronic(s.rng), snare(s.rng, 1.1)
+    for i in range(N):
+        b = s.beat_no(i)
+        if b in (0, 2):
+            s.put(k, s.t_of(i), human=False)
+        if b == 2:
+            s.put(sn, s.t_of(i), human=False)
+        s.put(hat(s.rng, 0.6), s.t_of(i, 0.5), human=False)
+    s.chords(8, N, gain=0.05)
+    _crash_on_phrases(s, 8, N)
+    return s.render(), SR, s.truth(f"{bpm:g}（キック1・3、スネア3）", "ハーフタイム")
+
+
+def hardcore(bpm=164.0, seed=54, dur=70.0):
+    """Four-on-the-floor kick at 164, claps on 2 and 4, 16th hats."""
+    s = Song(dur, bpm, seed, start=0.15)
+    N = s.nbeats()
+    k, cl = kick_electronic(s.rng), snare(s.rng, 0.9, clap=True)
+    for i in range(N):
+        s.put(k, s.t_of(i), human=False)
+        if s.beat_no(i) in (1, 3):
+            s.put(cl, s.t_of(i), human=False)
+        for f in (0.25, 0.5, 0.75):
+            s.put(hat(s.rng, 0.5), s.t_of(i, f), human=False)
+    s.chords(8, N, gain=0.05)
+    _crash_on_phrases(s, 8, N)
+    return s.render(), SR, s.truth(f"hardcore {bpm:g}", "4つ打ち")
+
+
+def jersey(bpm=140.0, seed=55, dur=70.0):
+    """Jersey club: bouncing kicks (beat 1, the 'a' of 1, 2-and, 3 and the 'a' of 3), claps on 2 and 4."""
+    s = Song(dur, bpm, seed, start=0.25)
+    N = s.nbeats()
+    k, cl = kick_electronic(s.rng, 1.0), snare(s.rng, 0.9, clap=True)
+    for i in range(N):
+        b = s.beat_no(i)
+        if b == 0:
+            s.put(k, s.t_of(i), human=False)
+            s.put(k, s.t_of(i, 0.75), 0.8, human=False)
+        if b == 1:
+            s.put(k, s.t_of(i, 0.5), 0.8, human=False)
+            s.put(cl, s.t_of(i), human=False)
+        if b == 2:
+            s.put(k, s.t_of(i), 0.9, human=False)
+            s.put(k, s.t_of(i, 0.75), 0.8, human=False)
+        if b == 3:
+            s.put(cl, s.t_of(i), human=False)
+            s.put(cl, s.t_of(i, 0.5), 0.6, human=False)
+        s.put(hat(s.rng, 0.6), s.t_of(i, 0.5), human=False)
+    s.chords(8, N, gain=0.05)
+    _crash_on_phrases(s, 8, N)
+    return s.render(), SR, s.truth(f"jersey club {bpm:g}", "ジャージークラブ")
+
+
+# Genre cases added for the bar-phase / octave rules (kept apart from TRACKS and CHECK).
+GENRES = [
+    lambda: kick_bar_only(),
+    lambda: kick_bar_only(bpm=100.0, seed=56),
+    lambda: dnb_halftime(),
+    lambda: dnb_halftime(bpm=170.0, seed=57),
+    lambda: kick13_snare3(),
+    lambda: kick13_snare3(bpm=168.0, seed=58),
+    lambda: hardcore(),
+    lambda: hardcore(bpm=170.0, seed=59),
+    lambda: jersey(),
+    lambda: jersey(bpm=138.0, seed=60),
+    lambda: boom_bap(bpm=86.0, seed=61, jitter_ms=7.0, swing=0.56),
+    lambda: dnb(bpm=172.0, seed=62),
+]
