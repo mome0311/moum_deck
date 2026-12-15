@@ -51,7 +51,7 @@ PC だけで動く DJ ソフトです。手持ちの曲ライブラリを、DJ �
 | | |
 |---|---|
 | OS | Windows 10 / 11（動作確認済み）。macOS は対応作業中です（下記「macOS について」） |
-| 音声形式 | mp3 / wav / aiff / flac。AAC(m4a) / ALAC には別途 [ffmpeg](https://ffmpeg.org/) が必要です |
+| 音声形式 | mp3 / wav / aiff / flac / ogg / opus。AAC(m4a) / ALAC には別途 [ffmpeg](https://ffmpeg.org/) が必要です |
 | 出力 | 一般的なオーディオインターフェース、コントローラー内蔵のオーディオ（WASAPI / DirectSound / MME） |
 
 ### 対応コントローラー

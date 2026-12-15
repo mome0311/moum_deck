@@ -1,7 +1,8 @@
-"""Audio file decoding (F-22: mp3 / AAC(m4a) / ALAC / wav / aiff / flac).
+"""Audio file decoding (F-22: mp3 / AAC(m4a) / ALAC / wav / aiff / flac / Ogg Vorbis / Opus).
 
-wav/aiff/flac - and mp3, with libsndfile >= 1.1 (the bundled soundfile wheel) - are decoded
-directly via libsndfile (soundfile), no external binary needed. m4a(AAC)/ALAC (and mp3 if
+wav/aiff/flac and Ogg Vorbis / Opus - and mp3, with libsndfile >= 1.1 (the bundled soundfile
+wheel) - are decoded directly via libsndfile (soundfile), no external binary needed; an Ogg or
+mp3 file libsndfile cannot read (an older libsndfile, an odd stream) falls back to ffmpeg. m4a(AAC)/ALAC (and mp3 if
 libsndfile can't read it) are decoded by shelling out to the `ffmpeg` binary, which must be
 on PATH (see README_ja.md, "インストール"). Decoded PCM is cached on disk next to the analysis
 cache so repeated loads of the same file are fast (see library/analysis_cache.py).
@@ -17,9 +18,11 @@ import soundfile as sf
 
 from ..ffmpeg_setup import find_ffmpeg
 
-SUPPORTED_EXTENSIONS = {".mp3", ".m4a", ".alac", ".wav", ".aiff", ".aif", ".flac"}
+# .ogg / .oga: Ogg Vorbis (or FLAC / Opus in an Ogg file), .opus: Opus (moum player's D-6)
+SUPPORTED_EXTENSIONS = {".mp3", ".m4a", ".alac", ".wav", ".aiff", ".aif", ".flac", ".ogg", ".oga", ".opus"}
 _SOUNDFILE_EXTENSIONS = {".wav", ".aiff", ".aif", ".flac"}
 _FFMPEG_EXTENSIONS = {".mp3", ".m4a", ".alac"}
+_SOUNDFILE_FIRST_EXTENSIONS = {".mp3", ".ogg", ".oga", ".opus"}   # libsndfile, then ffmpeg
 
 ENGINE_SAMPLERATE = 44100
 FFMPEG_TIMEOUT_SEC = 20 * 60   # a hung ffmpeg must not block a load worker forever
@@ -159,7 +162,7 @@ def load_audio(path: Path, target_samplerate: int = ENGINE_SAMPLERATE) -> Loaded
 def _load_audio(path: Path, ext: str, target_samplerate: int) -> LoadedTrack:
     if ext in _SOUNDFILE_EXTENSIONS:
         data, samplerate = _decode_via_soundfile(path)
-    elif ext == ".mp3":
+    elif ext in _SOUNDFILE_FIRST_EXTENSIONS:
         try:
             data, samplerate = _decode_via_soundfile(path)
         except DecodeError:

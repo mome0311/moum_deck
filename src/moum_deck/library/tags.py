@@ -214,6 +214,8 @@ def _extract(path: Path, audio, strict: bool = False) -> Tags:
                 result = _from_vorbis(tags)
                 if module.startswith("mutagen.flac"):
                     result.has_artwork = bool(getattr(audio, "pictures", None))
+                else:   # Ogg Vorbis / Opus: cover art lives in METADATA_BLOCK_PICTURE comments
+                    result.has_artwork = bool(tags.get("metadata_block_picture"))
             else:
                 result = _from_easy(path)
     except Exception:  # noqa: BLE001 - a malformed tag must not lose the whole file

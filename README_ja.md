@@ -37,7 +37,7 @@ moum deck は、手持ちの曲ライブラリをDJコントローラー（ま�
   その他のMIDI / HIDコントローラー（Controller Setup で割り当て・キャリブレーション）。同時に2台まで（デッキ A·B / C·D）。
   Settings › Devices の **Use / Ignore** で、コントローラーとして使うデバイスを選べます。
 
-対応音声形式は mp3 / AAC(m4a) / ALAC / wav / aiff / flac です。
+対応音声形式は mp3 / AAC(m4a) / ALAC / wav / aiff / flac / Ogg Vorbis（.ogg .oga）/ Opus（.opus）です。
 
 ---
 
@@ -85,7 +85,7 @@ macOS / Linux 系のシェルでは `source venv/bin/activate` と `export PYTHO
 
 ### 2-3. ffmpeg（m4a / ALAC のときだけ）
 
-- wav / aiff / flac は `soundfile`（libsndfile）で再生します。mp3 も通常は libsndfile で読み、読めない mp3 だけ ffmpeg を使います。
+- wav / aiff / flac / ogg / opus は `soundfile`（libsndfile）で再生します。mp3 も通常は libsndfile で読み、読めない mp3・ogg・opus だけ ffmpeg を使います。
 - **AAC(m4a) / ALAC のデコードには、`ffmpeg` が PATH 上に必要**です。無いと、これらのファイルはライブラリに表示されません
   （アプリは落ちません）。ffmpeg の有無は起動ごとに1回調べるので、入れたあとは再起動してください。
 - Windows では https://www.gyan.dev/ffmpeg/builds/ などから入手して PATH に追加します。
@@ -233,7 +233,7 @@ Skip setup / Finish で完了として記録され、以後は自動では開き
 - **並べ替え**：既定は**アルバム順**（アルバム → ディスク/トラック番号 → 曲名）。列見出し（TITLE / ARTIST / ALBUM / BPM / KEY / GENRE / RATING / TIME / ADDED）を
   クリックで昇順、もう一度で降順（大文字小文字を区別せず、数字は数値順、空欄は常に末尾）。「#」見出しで既定の並びに戻ります。選んだ並びは次回起動後も保持されます。
   **ADDED** はファイルの追加日（iTunes取り込みはiTunesの追加日、それ以外はファイルがPCに作成された日）で、最初のクリックは新しい順です。
-- アーティスト・アルバム・トラック番号は、ファイルのタグ（MP3・AIFF・WAV・FLAC・M4A）から読みます。
+- アーティスト・アルバム・トラック番号は、ファイルのタグ（MP3・AIFF・WAV・FLAC・M4A・Ogg・Opus）から読みます。
 - **ライブラリの高さ**：デッキ領域とライブラリの間の細いバーをドラッグして変更します（レイアウト × デッキ数ごとに記憶。ダブルクリックで初期の高さ）。
 - **Library view**（Workspace › Library view、**Ctrl+L**、ライブラリ右上の FULL）：デッキ・ミキサー・波形を隠して、ライブラリを画面いっぱいに表示します。
   上に各デッキの曲名・BPM・残り時間のストリップが出て、そこへ曲をドラッグしても載せられます。Esc、右上の BACK、もう一度 Ctrl+L で戻ります。
