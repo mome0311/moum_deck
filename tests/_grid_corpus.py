@@ -458,6 +458,43 @@ def jersey(bpm=140.0, seed=55, dur=70.0):
     return s.render(), SR, s.truth(f"jersey club {bpm:g}", "ジャージークラブ")
 
 
+def kick_808(rng, gain=1.0):
+    """A long sub kick (about 50 Hz) with a short click."""
+    n = int(SR * 0.45)
+    t = np.arange(n) / SR
+    ph = 2 * np.pi * (46 * t + 30 * 0.05 * (1 - np.exp(-t / 0.05)))
+    y = np.sin(ph) * _env(n, 0.16) * 1.1
+    m = int(0.003 * SR)
+    y[:m] += rng.standard_normal(m) * _env(m, 0.001) * 0.2      # a little click, as sampled 808s have
+    return (y * gain).astype(np.float32)
+
+
+def snare_deep(rng, gain=1.0):
+    """A fat snare / rim with a loud body at 110-170 Hz (it leaks into a kick-band onset)."""
+    n = int(SR * 0.3)
+    t = np.arange(n) / SR
+    body = np.sin(2 * np.pi * (110 * t + 60 * 0.03 * (1 - np.exp(-t / 0.03)))) * _env(n, 0.07) * 0.8
+    noise = np.diff(rng.standard_normal(n + 1)) * _env(n, 0.06) * 0.25
+    return ((body + noise) * gain).astype(np.float32)
+
+
+def boom_bap_808(bpm=88.0, seed=71, dur=80.0):
+    """Hip-hop with a sub kick on 1 and 3 and a deep snare on 2 and 4 (8th hats)."""
+    s = Song(dur, bpm, seed, jitter_ms=5.0, start=0.3)
+    N = s.nbeats()
+    k, sn = kick_808(s.rng), snare_deep(s.rng, 1.0)
+    for i in range(N):
+        b = s.beat_no(i)
+        if b in (0, 2):
+            s.put(k, s.t_of(i))
+        if b in (1, 3):
+            s.put(sn, s.t_of(i))
+        s.put(hat(s.rng, 0.8), s.t_of(i))
+        s.put(hat(s.rng, 0.5), s.t_of(i, 0.5))
+    s.chords(0, N, gain=0.03)
+    return s.render(reverb=0.1), SR, s.truth(f"hip-hop {bpm:g}（808 のキック 1・3、低いスネア）", "ブーンバップ")
+
+
 # Genre cases added for the bar-phase / octave rules (kept apart from TRACKS and CHECK).
 GENRES = [
     lambda: kick_bar_only(),
@@ -472,4 +509,10 @@ GENRES = [
     lambda: jersey(bpm=138.0, seed=60),
     lambda: boom_bap(bpm=86.0, seed=61, jitter_ms=7.0, swing=0.56),
     lambda: dnb(bpm=172.0, seed=62),
+    lambda: boom_bap_808(),
+    lambda: boom_bap_808(bpm=84.0, seed=72),
+    lambda: boom_bap_808(bpm=88.0, seed=73),
+    lambda: dnb_halftime(bpm=156.0, seed=74),
+    lambda: dnb_halftime(bpm=158.0, seed=75),
+    lambda: kick13_snare3(bpm=157.0, seed=76),
 ]
