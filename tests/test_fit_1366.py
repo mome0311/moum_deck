@@ -56,7 +56,7 @@ def test_two_decks_fit_a_1366x768_screen_and_show_five_library_rows(qtbot):
 def test_four_decks_fit_the_screen_with_the_taskbar(qtbot):
     w = _window(qtbot, 4, "columns", (1366, 700))
     try:
-        assert w.minimumSizeHint().height() <= 728
+        assert w.minimumSizeHint().height() <= 700        # like two decks: fits a maximised 1366x768 window
         assert _rows(w) >= 2.0
         # the channel faders keep their travel (they were squeezed to ~50 px here before)
         for letter in ("A", "B", "C", "D"):
