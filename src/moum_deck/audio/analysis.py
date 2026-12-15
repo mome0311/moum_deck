@@ -49,6 +49,18 @@ class BeatGrid:
         n = int((duration_sec - self.first_beat_sec) / self.beat_period_sec) + 1
         return self.first_beat_sec + np.arange(max(0, n)) * self.beat_period_sec
 
+    def display_beats(self, duration_sec: float) -> tuple[np.ndarray, int]:
+        """Every beat from the start of the track, and the index of the first bar line in
+        it. first_beat_sec is beat 1 of a bar and can be up to a bar into the track; the
+        beats before it (a pickup, an intro) are still beats and are drawn too."""
+        p = self.beat_period_sec
+        if p <= 0:
+            return np.array([]), 0
+        before = int(np.floor(self.first_beat_sec / p + 1e-9))
+        start = self.first_beat_sec - before * p
+        n = int((duration_sec - start) / p) + 1
+        return start + np.arange(max(0, n)) * p, before % 4
+
 
 @dataclass
 class KeyResult:
@@ -531,6 +543,219 @@ def detect_bpm_and_grid(samples: np.ndarray, samplerate: int,
     first_beat_sec = phase % period_sec
     return BeatGrid(bpm=round(bpm, 3), first_beat_sec=round(float(first_beat_sec), 4),
                     beat_period_sec=round(period_sec, 6))
+
+
+# ---------------------------------------------------------------------------------------
+# Bar lines (which beat is the 1) and the tempo octave
+#
+# detect_bpm_and_grid() finds the beat itself precisely, but on its own it put "beat 1" on
+# whichever beat came first (so bar lines were right about one time in four) and folded
+# every tempo into PREFERRED_BPM, which turned 82 BPM hip-hop into 164 and some 174 BPM
+# drum & bass into 87. analyse_beat_grid() adds two decisions on top of that grid, from
+# a second, cheap look at the track (mono at samplerate / 8):
+#  * octave: only where both T and 2T are plausible DJ tempos (OCTAVE_RANGE). On the fast
+#    grid a backbeat (snare / clap) on two of every four beats means the fast tempo
+#    (drum & bass two-step); one in four means a backbeat at the slow tempo (hip-hop).
+#  * bar phase: for each of the 4 candidate positions of beat 1, how well the kick / snare
+#    pattern fits common bar patterns, how much the harmony changes there (chords change on
+#    bar lines) and how much louder the next bar is than the previous one (sections,
+#    crashes and drops start on bar lines).
+# Measured on a synthetic set with known bar lines (tools/grid_benchmark.py).
+# ---------------------------------------------------------------------------------------
+OCTAVE_RANGE = (78.0, 180.0)
+_ST_F, _ST_H = 256, 64          # onset STFT at samplerate/8: 46 ms frames, 11.6 ms hop
+_CH_F, _CH_H = 2048, 256        # chroma STFT: 370 ms frames, 46 ms hop
+_ONSET_WIN_SEC = 0.035          # an onset belongs to a beat when it is within +-35 ms of it
+_BAR_PATTERNS = (               # (kick, snare) strength per beat of the bar, beat 1 first
+    ((1, 0, 1, 0), (0, 1, 0, 1)),       # rock / pop / hip-hop backbeat
+    ((1, 0, 0.5, 0), (0, 1, 0, 1)),     # backbeat, lighter kick on 3
+    ((1, 1, 1, 1), (0, 1, 0, 1)),       # four to the floor with claps on 2 and 4
+    ((1, 0, 0, 0), (0, 0, 1, 0)),       # half-time (dubstep, trap)
+    ((1, 0, 0, 0), (0, 1, 0, 1)),       # drum & bass two-step
+)
+
+
+@dataclass
+class _Structure:
+    rate: float              # frames per second of the onset curves
+    offset: float            # time of frame 0's centre
+    low_on: np.ndarray       # kick-band (30-150 Hz) onset strength per frame
+    mid_on: np.ndarray       # snare-band (250-2700 Hz) onset strength per frame
+    loud: np.ndarray         # log energy per frame
+    chroma_rate: float
+    chroma_offset: float
+    chroma: np.ndarray       # (frames, 12)
+    duration: float
+
+
+def _structure_features(samples: np.ndarray, samplerate: int) -> _Structure | None:
+    n = len(samples)
+    dec = _Decimator(n)
+    for a in range(0, n, _CHUNK):
+        dec.push(_mono_block(samples, a, a + _CHUNK).astype(np.float32, copy=False), a + _CHUNK >= n)
+    x = dec.out
+    del dec
+    rate = samplerate / _LOW_DECIM
+    if x is None or len(x) < _CH_F * 2:
+        return None
+    win = np.hanning(_ST_F).astype(np.float32)
+    freqs = np.fft.rfftfreq(_ST_F, 1 / rate)
+    low = (freqs >= _LOW_BAND[0]) & (freqs <= _LOW_BAND[1])
+    mid = (freqs >= 250.0) & (freqs <= 2700.0)
+    nf = (len(x) - _ST_F) // _ST_H
+    low_e, mid_e, tot = np.zeros(nf), np.zeros(nf), np.zeros(nf)
+    for s in range(0, nf, 4096):
+        e = min(nf, s + 4096)
+        frames = np.lib.stride_tricks.sliding_window_view(x[s * _ST_H:(e - 1) * _ST_H + _ST_F], _ST_F)[::_ST_H] * win
+        sp = np.abs(np.fft.rfft(frames, axis=1)) ** 2
+        low_e[s:e] = sp[:, low].sum(axis=1)
+        mid_e[s:e] = np.log1p(1e3 * sp[:, mid]).sum(axis=1)
+        tot[s:e] = sp.sum(axis=1)
+    low_on = np.maximum(np.diff(np.log1p(1e3 * low_e), prepend=0.0), 0.0)
+    mid_on = np.maximum(np.diff(mid_e, prepend=0.0), 0.0)
+    loud = np.log(tot + 1e-9)
+    del low_e, mid_e, tot
+    win2 = np.hanning(_CH_F).astype(np.float32)
+    f2 = np.fft.rfftfreq(_CH_F, 1 / rate)
+    sel = (f2 >= 65.0) & (f2 <= 2000.0)
+    pitch = (np.round(12 * np.log2(f2[sel] / 440.0)) % 12).astype(np.int64)
+    fold = np.zeros((int(sel.sum()), 12))
+    fold[np.arange(len(pitch)), pitch] = 1.0
+    nf2 = (len(x) - _CH_F) // _CH_H
+    chroma = np.zeros((nf2, 12))
+    for s in range(0, nf2, 256):
+        e = min(nf2, s + 256)
+        frames = np.lib.stride_tricks.sliding_window_view(x[s * _CH_H:(e - 1) * _CH_H + _CH_F], _CH_F)[::_CH_H] * win2
+        chroma[s:e] = np.sqrt(np.abs(np.fft.rfft(frames, axis=1))[:, sel]) @ fold
+    return _Structure(rate=rate / _ST_H, offset=_ST_F / 2 / rate, low_on=low_on, mid_on=mid_on, loud=loud,
+                      chroma_rate=rate / _CH_H, chroma_offset=_CH_F / 2 / rate, chroma=chroma,
+                      duration=len(x) / rate)
+
+
+def _beats(st: _Structure, phase: float, period: float) -> np.ndarray:
+    return phase + np.arange(max(0, int((st.duration - phase) / period))) * period
+
+
+def _onsets_at(st: _Structure, beats: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Strongest kick-band and snare-band onset within +-_ONSET_WIN_SEC of each beat."""
+    n = len(st.low_on)
+    a = np.clip(((beats - _ONSET_WIN_SEC - st.offset) * st.rate).astype(np.int64), 0, n)
+    b = np.clip(((beats + _ONSET_WIN_SEC - st.offset) * st.rate).astype(np.int64) + 1, 0, n)
+    w = int(np.max(b - a, initial=0))
+    if w <= 0:
+        return np.zeros(len(beats)), np.zeros(len(beats))
+    idx = np.minimum(a[:, None] + np.arange(w)[None, :], n - 1)
+    valid = idx < b[:, None]
+    lo = np.where(valid, st.low_on[idx], 0.0).max(axis=1)
+    mi = np.where(valid, st.mid_on[idx], 0.0).max(axis=1)
+    return lo, mi
+
+
+def _window_mean(arr: np.ndarray, rate: float, offset: float, t0: np.ndarray, t1: np.ndarray) -> np.ndarray:
+    """Mean of arr (frames along axis 0) over [t0, t1) for each pair; NaN where the window
+    runs off either end of the track (the silence before the first note would otherwise
+    read as a huge jump at the first beat)."""
+    csum = np.concatenate([np.zeros((1,) + arr.shape[1:]), np.cumsum(arr, axis=0)])
+    a = np.clip(((t0 - offset) * rate).astype(np.int64), 0, len(arr))
+    b = np.clip(((t1 - offset) * rate).astype(np.int64), 0, len(arr))
+    cnt = (b - a).astype(float)
+    out = (csum[b] - csum[a]) / np.maximum(cnt, 1).reshape((-1,) + (1,) * (arr.ndim - 1))
+    out[cnt < 0.9 * (t1 - t0) * rate] = np.nan
+    return out
+
+
+def _choose_octave(st: _Structure, bpm: float, phase: float) -> tuple[float, float]:
+    """(bpm, phase) after deciding between T and 2T where both are plausible."""
+    lo, hi = OCTAVE_RANGE
+    if 2 * lo <= bpm < hi:
+        slow, fast = bpm / 2, bpm
+    elif lo <= bpm < hi / 2:
+        slow, fast = bpm, bpm * 2
+    else:
+        return bpm, phase
+    pf = 60.0 / fast
+    low_ref, mid_ref = float(st.low_on.mean()) + 1e-12, float(st.mid_on.mean()) + 1e-12
+    # the fast grid on the hits (a slow grid can sit half a fast beat off, on the hats)
+    best = None
+    for k in (0, 1):
+        ph = phase + k * pf / 2
+        kk, ss = _onsets_at(st, _beats(st, ph, pf))
+        if len(kk) < 16:
+            return bpm, phase
+        score = kk.mean() / low_ref + ss.mean() / mid_ref
+        if best is None or score > best[0]:
+            best = (score, ph, kk, ss)
+    _, ph, kk, ss = best
+    kp = np.array([kk[j::4].mean() for j in range(4)])
+    sp = np.array([ss[j::4].mean() for j in range(4)])
+    excess = sp / (sp.mean() + 1e-12) - kp / (kp.mean() + 1e-12)     # snare beyond what the kick explains
+    top = int(np.argmax(excess))
+    base = float(np.mean([excess[(top + 1) % 4], excess[(top + 3) % 4]]))
+    if excess[top] - base < 0.3:          # no clear backbeat: keep the octave detect_bpm_and_grid chose
+        return bpm, phase
+    if excess[(top + 2) % 4] - base > 0.4 * (excess[top] - base):
+        return fast, ph % pf               # backbeat on 2 of 4 fast beats: the fast tempo
+    ps = 60.0 / slow                       # one in four: a backbeat at the slow tempo
+    cands = []
+    for k in (0, 1):
+        kk, ss = _onsets_at(st, _beats(st, (ph + k * pf) % ps, ps))
+        cands.append((kk.mean() / low_ref + ss.mean() / mid_ref, (ph + k * pf) % ps))
+    return slow, max(cands)[1]
+
+
+def _corr(a, b) -> float:
+    a = np.asarray(a, float) - np.mean(a)
+    b = np.asarray(b, float) - np.mean(b)
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    return float(a @ b / (na * nb)) if na > 1e-12 and nb > 1e-12 else 0.0
+
+
+def _bar_phase(st: _Structure, phase: float, period: float) -> int:
+    """Which of the beats phase + k*period (k = 0..3) is beat 1 of the bar."""
+    beats = _beats(st, phase, period)
+    if len(beats) < 16:
+        return 0
+    kk, ss = _onsets_at(st, beats)
+    c0 = _window_mean(st.chroma, st.chroma_rate, st.chroma_offset, beats - 2 * period, beats)
+    c1 = _window_mean(st.chroma, st.chroma_rate, st.chroma_offset, beats, beats + 2 * period)
+    n0, n1 = np.linalg.norm(c0, axis=1), np.linalg.norm(c1, axis=1)
+    ok = (n0 > 1e-9) & (n1 > 1e-9) & np.isfinite(n0) & np.isfinite(n1)
+    harm = np.zeros(len(beats))
+    harm[ok] = 1.0 - np.sum(c0[ok] * c1[ok], axis=1) / (n0[ok] * n1[ok])
+    l0 = _window_mean(st.loud, st.rate, st.offset, beats - 4 * period, beats)
+    l1 = _window_mean(st.loud, st.rate, st.offset, beats, beats + 4 * period)
+    jump = np.nan_to_num(np.maximum(l1 - l0, 0.0))
+
+    def profile(v):
+        return np.array([v[j::4].mean() for j in range(4)])
+
+    kp, sp, hp, lp = profile(kk), profile(ss), profile(harm), profile(jump)
+    kick_varies = np.std(kp) / (kp.mean() + 1e-12) > 0.05
+    scores = []
+    for phi in range(4):
+        k_r, s_r = np.roll(kp, -phi), np.roll(sp, -phi)
+        drum = max(0.5 * (_corr(k_r, tk) * kick_varies + _corr(s_r, ts)) for tk, ts in _BAR_PATTERNS)
+        h = (hp[phi] - hp.mean()) / (hp.std() + 1e-12)
+        ld = (lp[phi] - lp.mean()) / (lp.std() + 1e-12)
+        scores.append(drum + 0.5 * h + 0.5 * ld)
+    return int(np.argmax(scores))
+
+
+def analyse_beat_grid(samples: np.ndarray, samplerate: int) -> BeatGrid:
+    """The beat grid the library stores: detect_bpm_and_grid() plus the tempo octave and
+    the bar lines. first_beat_sec is beat 1 of a bar, folded into [0, one bar)."""
+    grid = detect_bpm_and_grid(samples, samplerate)
+    if grid.beat_period_sec <= 0 or len(samples) < samplerate * 4:
+        return grid
+    st = _structure_features(samples, samplerate)
+    if st is None or not (np.any(st.low_on > 0) or np.any(st.mid_on > 0)):
+        return grid
+    bpm, phase = _choose_octave(st, grid.bpm, grid.first_beat_sec)
+    period = 60.0 / bpm
+    phase %= period
+    phi = _bar_phase(st, phase, period)
+    first = (phase + phi * period) % (4 * period)
+    return BeatGrid(bpm=round(bpm, 3), first_beat_sec=round(float(first), 4), beat_period_sec=round(period, 6))
 
 
 def detect_key(samples: np.ndarray, samplerate: int) -> KeyResult:

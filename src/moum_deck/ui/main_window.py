@@ -3347,17 +3347,18 @@ class MainWindow(QMainWindow):
                        snap.duration_sec)
                 cached = self._beat_cache.get(deck_id)
                 if cached is None or cached[0] != key:
-                    cached = (key, deck.beat_grid.beat_times(snap.duration_sec).tolist())
+                    times, bar_offset = deck.beat_grid.display_beats(snap.duration_sec)
+                    cached = (key, times.tolist(), bar_offset)
                     self._beat_cache[deck_id] = cached
-                beat_times = cached[1]
+                beat_times, bar_offset = cached[1], cached[2]
             else:
-                beat_times = []
+                beat_times, bar_offset = [], 0
             cue_markers = [(c.position_sec, c.color, i) for i, c in list(deck.hot_cues.items())]
             loop_region = (deck.loop.start_sec, deck.loop.end_sec) if deck.loop and deck.loop_active else None
-            dw.overview_waveform.set_playback_state(pos, beat_times, cue_markers, loop_region)
+            dw.overview_waveform.set_playback_state(pos, beat_times, cue_markers, loop_region, bar_offset)
             zoom = dw.zoom_waveform if rows else self.zoom_waveforms[deck_id]
             zoom.grid_edit = deck.grid_edit      # also follows the controller's GRID button
-            zoom.set_playback_state(pos, beat_times, cue_markers, loop_region)
+            zoom.set_playback_state(pos, beat_times, cue_markers, loop_region, bar_offset)
 
             strip = self.mixer_widget.channel_strips.get(theme.DECK_LETTERS[deck_id])
             if strip is not None:

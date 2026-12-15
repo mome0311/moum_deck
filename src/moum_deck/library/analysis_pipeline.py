@@ -22,7 +22,9 @@ WAVEFORM_BUCKET_SIZE = analysis_mod.WAVEFORM_BUCKET
 #     tracks get the detailed waveform too.
 # 4 = tempo refined by beat-phase drift across the track (synced decks drifted apart)
 # 5 = improved BPM / beat-grid detector (audio/analysis.py) - everything is redone.
-ANALYSIS_VERSION = 5
+# 6 = bar lines (beat 1 of the bar) and the tempo octave (82 BPM hip-hop, 174 BPM drum &
+#     bass) are detected (analysis.analyse_beat_grid). Hand-edited grids stay as they are.
+ANALYSIS_VERSION = 6
 
 
 def grid_is_edited(grid: BeatGridRecord | None) -> bool:
@@ -68,7 +70,7 @@ def analyze_and_store(store: LibraryStore, store_root: Path | None, track: Track
         except (DecodeError, UnsupportedFormatError, FileNotFoundError) as exc:
             raise AnalysisError(f"{abs_path.name}: {exc}") from exc
 
-    grid = analysis_mod.detect_bpm_and_grid(loaded.samples, loaded.samplerate)
+    grid = analysis_mod.analyse_beat_grid(loaded.samples, loaded.samplerate)
     key = analysis_mod.detect_key(loaded.samples, loaded.samplerate)
     waveform = analysis_mod.compute_waveform(loaded.samples, loaded.samplerate, bucket_size=WAVEFORM_BUCKET_SIZE)
 
