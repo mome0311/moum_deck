@@ -211,3 +211,29 @@ def test_not_asked_while_a_deck_is_playing(qapp, tmp_path, monkeypatch):
         assert "_original" in asked[0][2]          # the message names the folder
     finally:
         _close(w)
+
+
+def test_not_asked_while_a_paused_deck_is_scratched(qapp, tmp_path, monkeypatch):
+    """Review 68eb758: a hand on the jog of a paused deck counts as playing."""
+    from PySide6.QtWidgets import QMessageBox
+    from moum_deck.library.models import Track
+    from moum_deck.ui.main_window import MainWindow
+
+    root = tmp_path / "music"
+    _wav(root / "song.wav")
+    asked = []
+    w = MainWindow()
+    try:
+        store = w.library.stores["local"][0]
+        store.upsert_track(Track(id=None, rel_path=str(root / "_original" / "song.wav"), title="old copy"))
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.No)
+        deck = w.audio_engine.mixer.decks["1"]
+        assert not deck.playing
+        deck.scratching = True
+        _scan(qapp, w, root)
+        assert asked == [] and not w.settings.original_cleanup_asked
+        deck.scratching = False
+        _scan(qapp, w, root)
+        assert len(asked) == 1
+    finally:
+        _close(w)

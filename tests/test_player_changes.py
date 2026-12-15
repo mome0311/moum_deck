@@ -630,3 +630,33 @@ def test_a_commit_right_after_ours_is_not_absorbed(lib, monkeypatch):
     assert done and r.applied == 1
     assert not r.own_commit_absorbed
     assert store.poll_external_change()                     # moum player's row is seen
+
+
+@pytest.mark.parametrize("player", [True, False])
+def test_deleting_a_player_playlist_says_it_comes_back(qtbot, monkeypatch, player):
+    """moum player sends its playlist again whole, so a delete here is undone later: the
+    question says so and where to delete it for good, and keeps it unless told otherwise."""
+    from PySide6.QtWidgets import QMessageBox
+
+    from moum_deck.ui.i18n import tr
+    from moum_deck.ui.library_widget import LibraryWidget
+    w = LibraryWidget(["1", "2"])
+    qtbot.addWidget(w)
+    asked, deleted = [], []
+    w.delete_playlist_requested.connect(deleted.append)
+    monkeypatch.setattr(w, "_exec_menu", lambda menu, pos: next(
+        x for x in menu.actions() if x.text() == tr("Delete")))
+
+    def answer(parent, title, text, *rest):
+        asked.append((text, rest))
+        return QMessageBox.Yes if len(asked) > 1 else QMessageBox.No
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    w._playlist_context(7, "Friday set", w.mapToGlobal(w.rect().center()), player)
+    w._playlist_context(7, "Friday set", w.mapToGlobal(w.rect().center()), player)
+    assert deleted == [7]                                   # No keeps it, Yes deletes it
+    text, rest = asked[0]
+    if player:
+        assert "Friday set" in text and "moum player" in text
+        assert rest and rest[-1] == QMessageBox.No          # the safe answer is the default
+    else:
+        assert "moum player" not in text

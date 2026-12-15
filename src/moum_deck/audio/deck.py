@@ -146,6 +146,12 @@ class Deck:
             self.play_stamp = next_stamp()
         self._playing = bool(value)
 
+    @property
+    def in_hand(self) -> bool:
+        """Playing, or a paused deck the DJ is scratching / jog-searching right now: a modal
+        question would get in the way of either."""
+        return self.playing or self.scratching or self._auto_scratch
+
     # ---- loading -----------------------------------------------------
     def load(self, track: LoadedTrack, *, beat_grid: BeatGrid | None = None,
              hot_cues: dict[int, HotCue] | None = None, loop: LoopRegion | None = None,

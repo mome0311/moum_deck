@@ -2911,10 +2911,10 @@ class MainWindow(QMainWindow):
     def _offer_original_cleanup(self):
         """Tracks listed from moum player's "_original" folders by scans before they were left
         out: ask once whether to take them out of the library (default: keep them). Not while
-        a deck is playing (the question is modal): the next scan asks instead."""
+        a deck is playing or being scratched (the question is modal): the next scan asks instead."""
         if self.settings.original_cleanup_asked:
             return
-        if any(d.playing for d in self.audio_engine.mixer.decks.values()):
+        if any(d.in_hand for d in self.audio_engine.mixer.decks.values()):
             return
         store = self.library.stores["local"][0]
         try:
