@@ -581,11 +581,32 @@ class _Structure:
     offset: float            # time of frame 0's centre
     low_on: np.ndarray       # kick-band (30-150 Hz) onset strength per frame
     mid_on: np.ndarray       # snare-band (250-2700 Hz) onset strength per frame
+    sub_on: np.ndarray       # sub band (30-90 Hz, longer frames) onset strength per frame: kicks, not snare bodies
     loud: np.ndarray         # log energy per frame
     chroma_rate: float
     chroma_offset: float
     chroma: np.ndarray       # (frames, 12)
     duration: float
+
+
+_SUB_F = 512                    # 93 ms frames at samplerate/8: 10.8 Hz bins, enough to tell 50 Hz from 150 Hz
+_SUB_BAND = (30.0, 90.0)
+
+
+def _sub_onsets(x: np.ndarray, nframes: int, rate: float) -> np.ndarray:
+    """Onset strength of the sub band, one value per onset-STFT frame (same frame centres). A
+    kick's body sits down here; a snare's low body (110-200 Hz) and its noise do not."""
+    pad = (_SUB_F - _ST_F) // 2
+    xp = np.concatenate([np.zeros(pad, np.float32), x, np.zeros(_SUB_F, np.float32)])
+    win = np.hanning(_SUB_F).astype(np.float32)
+    freqs = np.fft.rfftfreq(_SUB_F, 1 / rate)
+    band = (freqs >= _SUB_BAND[0]) & (freqs <= _SUB_BAND[1])
+    e = np.zeros(nframes)
+    for s in range(0, nframes, 4096):
+        t = min(nframes, s + 4096)
+        frames = np.lib.stride_tricks.sliding_window_view(xp[s * _ST_H:(t - 1) * _ST_H + _SUB_F], _SUB_F)[::_ST_H] * win
+        e[s:t] = (np.abs(np.fft.rfft(frames, axis=1)) ** 2)[:, band].sum(axis=1)
+    return np.maximum(np.diff(np.log1p(1e3 * e), prepend=0.0), 0.0)
 
 
 def _structure_features(samples: np.ndarray, samplerate: int) -> _Structure | None:
@@ -613,6 +634,7 @@ def _structure_features(samples: np.ndarray, samplerate: int) -> _Structure | No
         mid_b[s:e] = np.log1p(1e3 * sp[:, mid])
         tot[s:e] = sp.sum(axis=1)
     low_on = np.maximum(np.diff(np.log1p(1e3 * low_e), prepend=0.0), 0.0)
+    sub_on = _sub_onsets(x, nf, rate)
     # median over the band's bins of each bin's rise: a snare / clap lifts the whole band, while a
     # chord change or one ringing note lifts a few bins only
     mid_on = np.median(np.maximum(np.diff(mid_b, axis=0, prepend=0.0), 0.0), axis=1)
@@ -630,7 +652,7 @@ def _structure_features(samples: np.ndarray, samplerate: int) -> _Structure | No
         e = min(nf2, s + 256)
         frames = np.lib.stride_tricks.sliding_window_view(x[s * _CH_H:(e - 1) * _CH_H + _CH_F], _CH_F)[::_CH_H] * win2
         chroma[s:e] = np.sqrt(np.abs(np.fft.rfft(frames, axis=1))[:, sel]) @ fold
-    return _Structure(rate=rate / _ST_H, offset=_ST_F / 2 / rate, low_on=low_on, mid_on=mid_on, loud=loud,
+    return _Structure(rate=rate / _ST_H, offset=_ST_F / 2 / rate, low_on=low_on, mid_on=mid_on, sub_on=sub_on, loud=loud,
                       chroma_rate=rate / _CH_H, chroma_offset=_CH_F / 2 / rate, chroma=chroma,
                       duration=len(x) / rate)
 
@@ -654,6 +676,18 @@ def _onsets_at(st: _Structure, beats: np.ndarray) -> tuple[np.ndarray, np.ndarra
     return lo, mi
 
 
+def _sub_at(st: _Structure, beats: np.ndarray) -> np.ndarray:
+    """Strongest sub-band onset within +-_ONSET_WIN_SEC of each beat."""
+    n = len(st.sub_on)
+    a = np.clip(((beats - _ONSET_WIN_SEC - st.offset) * st.rate).astype(np.int64), 0, n)
+    b = np.clip(((beats + _ONSET_WIN_SEC - st.offset) * st.rate).astype(np.int64) + 1, 0, n)
+    w = int(np.max(b - a, initial=0))
+    if w <= 0:
+        return np.zeros(len(beats))
+    idx = np.minimum(a[:, None] + np.arange(w)[None, :], n - 1)
+    return np.where(idx < b[:, None], st.sub_on[idx], 0.0).max(axis=1)
+
+
 def _window_mean(arr: np.ndarray, rate: float, offset: float, t0: np.ndarray, t1: np.ndarray) -> np.ndarray:
     """Mean of arr (frames along axis 0) over [t0, t1) for each pair; NaN where the window
     runs off either end of the track (the silence before the first note would otherwise
@@ -667,7 +701,6 @@ def _window_mean(arr: np.ndarray, rate: float, offset: float, t0: np.ndarray, t1
     return out
 
 
-FAST_STAYS_RANGE = (160.0, 180.0)      # a fast tempo in here that shows fast-grid evidence is kept
 _SIXTEENTHS_MIN = 0.3                  # event weight at 1/4 + 3/4 of a fast beat, relative to that on the beat + half
 _SIXTEENTHS_EACH = 0.05                # ...and each of the two quarters needs this share of all event weight
 _KICK_BEAT_MIN = 0.5                   # a kick position counts when it is this strong against the strongest
@@ -680,14 +713,15 @@ def _hat_events(samples: np.ndarray, samplerate: int) -> tuple[np.ndarray, np.nd
     return t + _REST_OFFSET_SEC if t.size else t, w
 
 
-def _fast_stays(fast: float, ph: float, pf: float, kp: np.ndarray, events) -> bool:
-    """True when the fast grid is the tempo even if the backbeat looks like one in four:
-    the fast beat is 160-180 and either the kick is on two beats two fast beats apart
-    (kick on fast 1 and 3; at the slow tempo that would be a kick on every beat) or the
-    onsets are packed into the quarters of the fast beat (16th hats; at the slow tempo they
-    would be 32nds). events() gives the (times, weights) of the onsets, computed on demand."""
-    if not FAST_STAYS_RANGE[0] <= fast <= FAST_STAYS_RANGE[1]:
-        return False
+def _fast_stays(ph: float, pf: float, ks: np.ndarray, events) -> bool:
+    """True when the fast grid is the tempo even if the backbeat looks like one in four: either
+    the kick is on two beats two fast beats apart (kick on fast 1 and 3; at the slow tempo that
+    would be a kick on every beat) or the onsets are packed into the quarters of the fast beat
+    (16th hats; at the slow tempo they would be 32nds). ks: the sub-band onset strength (kicks,
+    not snare bodies) at each of the 4 fast beats of a bar. No tempo range: the caller only asks
+    where both T and 2T are plausible DJ tempos (OCTAVE_RANGE). events() gives the (times,
+    weights) of the onsets, computed on demand."""
+    kp = ks
     top = float(kp.max())
     if top > 0 and any(kp[a] >= _KICK_BEAT_MIN * top and kp[a + 2] >= _KICK_BEAT_MIN * top for a in (0, 1)):
         return True
@@ -726,7 +760,8 @@ def _choose_octave(st: _Structure, bpm: float, phase: float, events=None) -> tup
     _, ph, kk, ss = best
     kp = np.array([kk[j::4].mean() for j in range(4)])
     sp = np.array([ss[j::4].mean() for j in range(4)])
-    if _fast_stays(fast, ph, pf, kp, events):
+    ksub = _sub_at(st, _beats(st, ph, pf))
+    if _fast_stays(ph, pf, np.array([ksub[j::4].mean() for j in range(4)]), events):
         return fast, ph % pf
     excess = sp / (sp.mean() + 1e-12) - kp / (kp.mean() + 1e-12)     # snare beyond what the kick explains
     top = int(np.argmax(excess))
