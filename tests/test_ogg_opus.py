@@ -80,3 +80,58 @@ def test_a_file_libsndfile_cannot_read_falls_back_to_ffmpeg(tmp_path, monkeypatc
         return
     loaded = load_audio(path)
     assert used and abs(loaded.duration_sec - 1.5) < 0.05
+
+
+def _chain(tmp_path, name, subtype, sr):
+    a = _write(tmp_path / ("one" + name), subtype, sr)
+    b = _write(tmp_path / ("two" + name), subtype, sr)
+    out = tmp_path / ("chained" + name)
+    out.write_bytes(a.read_bytes() + b.read_bytes())
+    return out
+
+
+@pytest.mark.parametrize("name,subtype,sr", [(".ogg", "VORBIS", 44100), (".opus", "OPUS", 48000)])
+def test_a_chained_ogg_file_plays_to_the_end(tmp_path, name, subtype, sr):
+    # libsndfile stops after the first of two joined recordings: ffmpeg reads them all
+    path = _chain(tmp_path, name, subtype, sr)
+    assert decode.ogg_has_several_streams(path)
+    if not decode.ffmpeg_available():
+        pytest.skip("ffmpeg not installed")
+    loaded = load_audio(path, target_samplerate=44100)
+    assert abs(loaded.duration_sec - 3.0) < 0.1
+
+
+def test_a_single_stream_ogg_file_stays_with_libsndfile(tmp_path, monkeypatch):
+    path = _write(tmp_path / "a.ogg", "VORBIS", 44100)
+    assert not decode.ogg_has_several_streams(path)
+    monkeypatch.setattr(decode, "_decode_via_ffmpeg", lambda p, r: pytest.fail("ffmpeg was used"))
+    assert abs(load_audio(path).duration_sec - 1.5) < 0.05
+
+
+def test_the_stream_check_survives_odd_files(tmp_path):
+    junk = tmp_path / "junk.ogg"
+    junk.write_bytes(b"not an ogg file at all" * 100)
+    assert not decode.ogg_has_several_streams(junk)
+    cut = tmp_path / "cut.ogg"
+    cut.write_bytes(_write(tmp_path / "a.ogg", "VORBIS", 44100).read_bytes()[:5000])
+    assert not decode.ogg_has_several_streams(cut)
+    assert not decode.ogg_has_several_streams(tmp_path / "missing.ogg")
+
+
+def test_a_broken_cover_comment_is_not_artwork(tmp_path):
+    from mutagen.flac import Picture
+    from mutagen.oggvorbis import OggVorbis
+
+    broken = _write(tmp_path / "broken.ogg", "VORBIS", 44100)
+    f = OggVorbis(str(broken))
+    f["metadata_block_picture"] = ["this is not base64 picture data!!"]
+    f.save()
+    assert not read_tags(broken).has_artwork
+
+    empty = _write(tmp_path / "empty.ogg", "VORBIS", 44100)
+    f = OggVorbis(str(empty))
+    pic = Picture()
+    pic.type, pic.mime, pic.data = 3, "image/png", b""
+    f["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+    f.save()
+    assert not read_tags(empty).has_artwork

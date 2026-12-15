@@ -109,6 +109,47 @@ def _resample_linear(data: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarr
     return (data[idx0] * (1 - frac) + data[idx1] * frac).astype(np.float32)
 
 
+_OGG_EXTENSIONS = {".ogg", ".oga", ".opus"}
+_OGG_RESYNC_BYTES = 64 * 1024     # how far past a damaged page we look for the next one
+
+
+def ogg_has_several_streams(path: Path) -> bool:
+    """True when an Ogg file holds more than one logical stream: a chained file (two
+    recordings joined end to end, as some recorders and streams save them) or a
+    multiplexed one. libsndfile reads only the first stream of such a file - the rest of the
+    set would silently go missing - so those are decoded by ffmpeg from the start.
+
+    Only the 27-byte page headers are read (each page is skipped by its segment table), so
+    this costs a few milliseconds even for a long file."""
+    starts = 0
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                head = fh.read(27)
+                if len(head) < 27:
+                    return False
+                if head[:4] != b"OggS":
+                    # a damaged page: look for the next capture pattern nearby, else give up
+                    here = fh.tell() - len(head)
+                    fh.seek(here + 1)
+                    window = fh.read(_OGG_RESYNC_BYTES)
+                    at = window.find(b"OggS")
+                    if at < 0:
+                        return False
+                    fh.seek(here + 1 + at)
+                    continue
+                if head[5] & 0x02:          # beginning-of-stream page
+                    starts += 1
+                    if starts > 1:
+                        return True
+                segments = fh.read(head[26])
+                if len(segments) < head[26]:
+                    return False
+                fh.seek(sum(segments), 1)
+    except OSError:
+        return False     # unreadable here: the decoder says what is wrong
+
+
 def _decode_via_soundfile(path: Path) -> tuple[np.ndarray, int]:
     try:
         data, samplerate = sf.read(str(path), dtype="float32", always_2d=True)
@@ -162,6 +203,8 @@ def load_audio(path: Path, target_samplerate: int = ENGINE_SAMPLERATE) -> Loaded
 def _load_audio(path: Path, ext: str, target_samplerate: int) -> LoadedTrack:
     if ext in _SOUNDFILE_EXTENSIONS:
         data, samplerate = _decode_via_soundfile(path)
+    elif ext in _OGG_EXTENSIONS and ogg_has_several_streams(path) and ffmpeg_available():
+        data, samplerate = _decode_via_ffmpeg(path, target_samplerate)
     elif ext in _SOUNDFILE_FIRST_EXTENSIONS:
         try:
             data, samplerate = _decode_via_soundfile(path)

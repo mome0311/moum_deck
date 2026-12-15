@@ -109,6 +109,23 @@ def _from_mp4(tags) -> Tags:
                 album_artist=get("aART"), label=get(_MP4_LABEL), catalog_no=get(_MP4_CATALOG))
 
 
+def _vorbis_comment_has_picture(tags) -> bool:
+    """Ogg Vorbis / Opus cover art: a METADATA_BLOCK_PICTURE comment holding a base64 FLAC
+    picture block. Only a block that decodes to some image data counts, so a broken or
+    empty comment does not mark the track as having artwork."""
+    import base64
+
+    from mutagen.flac import Picture
+
+    for value in tags.get("metadata_block_picture") or []:
+        try:
+            if Picture(base64.b64decode(value, validate=False)).data:
+                return True
+        except Exception:  # noqa: BLE001 - a malformed block is "no picture", never a failed read
+            continue
+    return False
+
+
 def _from_vorbis(tags) -> Tags:
     def get(*keys: str) -> str:
         for k in keys:
@@ -215,7 +232,7 @@ def _extract(path: Path, audio, strict: bool = False) -> Tags:
                 if module.startswith("mutagen.flac"):
                     result.has_artwork = bool(getattr(audio, "pictures", None))
                 else:   # Ogg Vorbis / Opus: cover art lives in METADATA_BLOCK_PICTURE comments
-                    result.has_artwork = bool(tags.get("metadata_block_picture"))
+                    result.has_artwork = _vorbis_comment_has_picture(tags)
             else:
                 result = _from_easy(path)
     except Exception:  # noqa: BLE001 - a malformed tag must not lose the whole file
