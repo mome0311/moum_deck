@@ -8,14 +8,14 @@ error looked like "Dark mode" and the next light notice wrote over it before it 
 - warn  (注意):     amber, 12 s. Something did not work as asked, or wants a look.
 - error (エラー):   red, 20 s. Something failed.
 
-A warning or an error is not written over by a lighter notice: the lighter one waits and
-shows for what is left of its own time once the bar is free. A click on the bar puts a
+A warning or an error is not written over by a lighter notice: the lighter one waits and,
+once the bar is free, shows for its own time counted from then (a 12 s warning that came
+during a 20 s error is not used up by the error). Several waiting notices keep their order:
+the highest level first, the newest first within a level. A click on the bar puts a
 warning or an error away. A message written to the bar directly (bar.showMessage) is left
 alone: this only manages what came through show().
 """
 from __future__ import annotations
-
-import time
 
 from PySide6.QtCore import QEvent, QObject, QTimer
 
@@ -23,6 +23,7 @@ from . import theme
 
 LEVELS = ("info", "done", "warn", "error")
 RANK = {name: i for i, name in enumerate(LEVELS)}
+MAX_WAITING = 8              # notices waiting behind a warning / error
 DURATION_MS = {"info": 4000, "done": 6000, "warn": 12000, "error": 20000}
 _COLOR_TOKEN = {"info": None, "done": "LOOP_TEXT", "warn": "CAUTION_TEXT", "error": "METER_CLIP"}
 
@@ -38,7 +39,7 @@ class Notices(QObject):
         super().__init__(bar)
         self._bar = bar
         self._current: tuple[str, str] | None = None      # (text, level) shown by us
-        self._waiting: tuple[str, str, float] | None = None  # lighter notice: (text, level, until)
+        self._waiting: list[tuple[str, str, int]] = []       # lighter notices: (text, level, ms), oldest first
         self._writing = False
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -63,17 +64,17 @@ class Notices(QObject):
                 self.clear()
             return False
         if self._holding() and RANK[level] < RANK[self._current[1]]:
-            until = time.monotonic() + (duration / 1000 if duration else 3600.0)
-            self._waiting = (text, level, until)
+            self._waiting.append((text, level, duration))
+            del self._waiting[:-MAX_WAITING]            # the oldest of a long queue is dropped
             return False
-        self._waiting = None
+        self._waiting = []
         self._put(text, level, duration)
         return True
 
     def clear(self):
         self._timer.stop()
         self._current = None
-        self._waiting = None
+        self._waiting = []
         self._writing = True
         try:
             self._bar.clearMessage()
@@ -110,11 +111,10 @@ class Notices(QObject):
     def _expire(self):
         waiting = self._waiting
         self.clear()
-        if waiting is not None:
-            text, level, until = waiting
-            left = int((until - time.monotonic()) * 1000)
-            if left > 300:
-                self._put(text, level, left)
+        if waiting:
+            # the highest level first, the newest first within a level (max keeps the last of a tie)
+            text, level, ms = max(reversed(waiting), key=lambda n: RANK[n[1]])
+            self._put(text, level, ms)
 
     def _on_bar_changed(self, text: str):
         if self._writing or self._current is None:
@@ -122,7 +122,7 @@ class Notices(QObject):
         if text != self._current[0]:          # someone wrote to the bar directly
             self._timer.stop()
             self._current = None
-            self._waiting = None
+            self._waiting = []
             self._paint(None)
 
     def eventFilter(self, obj, event):
