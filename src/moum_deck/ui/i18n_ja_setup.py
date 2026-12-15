@@ -342,7 +342,7 @@ JA_ONBOARDING = {
 
 
 JA_UPDATE = {
-    "Update available": "Update available",
+    "Update available": "アップデートがあります",
     "View on GitHub": "GitHubで見る",
     "Skip this version": "このバージョンをスキップ",
     "Later": "あとで",
@@ -362,20 +362,20 @@ JA_UPDATE = {
     "Updated to moum deck {version}.": "moum deck {version} にアップデートしました。",
     "The update to moum deck {new} did not finish - this is still {old}. You can try again from Help > Check for updates...":
         "moum deck {new} へのアップデートが完了しませんでした（現在も {old} です）。ヘルプ › Check for updates... からもう一度お試しください。",
-    "Update": "Update",
+    "Update": "アップデート",
     "moum deck {version} is available": "moum deck {version} が公開されています",
-    "What's new": "What's new",
+    "What's new": "新機能",
     "No release notes were provided.": "リリースノートはありません。",
     "There is no installer for this computer attached to the release. \"Update now\" opens the release page so you can download it yourself.":
         "このリリースには、お使いのパソコン用のインストーラーが添付されていません。「Update now」を押すとリリースのページが開くので、そこから自分でダウンロードしてください。",
-    "Downloading": "Downloading",
+    "Downloading": "ダウンロード中",
     "The installer is downloading in the background. You can keep using moum deck; the audio is not affected.":
         "インストーラーをバックグラウンドでダウンロードしています。そのまま moum deck を使えます。音には影響しません。",
     "Starting download...": "ダウンロードを開始しています...",
-    "Ready to install": "Ready to install",
+    "Ready to install": "インストールの準備ができました",
     "The installer has been downloaded and checked. moum deck will close, then the installer starts. Start moum deck again when it has finished.":
         "インストーラーのダウンロードと確認が済みました。moum deck を終了してからインストーラーが起動します。インストールが終わったら、moum deck をもう一度起動してください。",
-    "Update failed": "Update failed",
+    "Update failed": "アップデートに失敗しました",
     "The update could not be downloaded or did not pass the check ({reason}). Nothing was installed. Please try again later or download it from the release page.":
         "アップデートをダウンロードできなかったか、確認に通りませんでした（{reason}）。何もインストールされていません。しばらくしてからもう一度試すか、リリースのページからダウンロードしてください。",
     "The installer could not be started. Please run the downloaded installer yourself or download it from the release page.":
