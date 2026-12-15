@@ -21,6 +21,7 @@ def _window(qtbot, count, layout, size):
     w.settings.deck_count, w.settings.ui_layout = count, layout
     w._apply_layout()
     w.show()
+    w.statusBar().showMessage("status")   # an empty status bar adds nothing to the minimum height, a message adds 22 px
     for deck_id, dw in w.deck_widgets.items():     # a loaded deck's texts
         dw.heading.set_lines("Deep Current (Extended Mix)", "Some Artist")
         dw.bpm_label.setText("128.00")

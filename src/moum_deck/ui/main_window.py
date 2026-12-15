@@ -574,7 +574,7 @@ class MainWindow(QMainWindow):
                         self.mixer_widget.setFixedWidth(400)
                     mid.addWidget(self.mixer_widget)
             top_layout.addLayout(mid, 440)
-            self.library_widget.setMinimumHeight(150)
+            self.library_widget.setMinimumHeight(128)
             weights = (640, 280)
         self.library_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._top = top
@@ -637,7 +637,7 @@ class MainWindow(QMainWindow):
         # thinner margins give the lanes the height back: a short strip's lanes are still
         # taller than the full-size strip's were
         four = self.settings.deck_count == 4
-        self.wave_strip.setMinimumHeight((88 if four else 60) if short else (100 if four else 80))
+        self.wave_strip.setMinimumHeight((80 if four else 60) if short else (100 if four else 80))
         self._strip_layout.setSpacing(4 if short else self._strip_spacing)
         self._fit_lane_badges(self.wave_strip.height() or 999)
         self.library_widget.set_short(short)
