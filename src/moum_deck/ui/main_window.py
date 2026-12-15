@@ -42,6 +42,7 @@ from ..partner.state import DeckState as PartnerDeckState, signature as partner_
 from ..video import encoder as video_encoder
 from ..video.session import DeckInfo
 from . import i18n, theme
+from .notices import Notices
 from .i18n import tr, trn
 from .theme_apply import switch_theme
 from .deck_strip import DeckStrip
@@ -605,7 +606,7 @@ class MainWindow(QMainWindow):
         i = max(0, min(len(steps) - 1, i + step))
         self.settings.waveform_zoom_beats = steps[i]
         self._apply_waveform_zoom()
-        self.statusBar().showMessage(tr("Waveform: {n} beats", n=steps[i]), 1500)
+        self.notify(tr("Waveform: {n} beats", n=steps[i]), "info")
         self.settings.save()
 
     def _apply_waveform_zoom(self):
@@ -667,7 +668,7 @@ class MainWindow(QMainWindow):
             return
         self._library_view = on
         self._apply_library_view()
-        self.statusBar().showMessage(tr("Library view - press Esc or BACK to return") if on else "", 2500)
+        self.notify(tr("Library view - press Esc or BACK to return") if on else "", "info")
 
     def _apply_library_view(self):
         on = self._library_view
@@ -707,7 +708,8 @@ class MainWindow(QMainWindow):
         self.settings.save()
         if switch_theme(name):
             self.setStyleSheet(theme.STYLESHEET)
-            self.statusBar().showMessage(tr("Dark mode") if name == "dark" else tr("Light mode"), 1500)
+            self.notices.recolor()
+            self.notify(tr("Dark mode") if name == "dark" else tr("Light mode"), "info")
         if hasattr(self, "dark_mode_action") and self.dark_mode_action.isChecked() != (name == "dark"):
             self.dark_mode_action.blockSignals(True)
             self.dark_mode_action.setChecked(name == "dark")
@@ -760,7 +762,7 @@ class MainWindow(QMainWindow):
         self._update_controller_indicators()
         self._show_master_info()
         self._refresh_library_view_keep_scroll()      # sidebar names
-        self.statusBar().clearMessage()
+        self.notices.clear()
         for attr in ("setup_page", "onboarding_page"):
             page = getattr(self, attr)
             if page is not None and self.stack.currentWidget() is not page:
@@ -861,6 +863,19 @@ class MainWindow(QMainWindow):
         self.header.refresh_clock()
         self._check_audio_errors()
 
+    @property
+    def notices(self) -> Notices:
+        """The status bar's notices in four levels (ui/notices.py)."""
+        n = self.__dict__.get("_notices_obj")
+        if n is None:
+            n = self._notices_obj = Notices(self.statusBar())
+        return n
+
+    def notify(self, text: str, level: str = "info", ms: int | None = None) -> bool:
+        """One line on the status bar: level info / done / warn / error (colour and time
+        follow the level; a warning or an error is not written over by a lighter notice)."""
+        return self.notices.show(text, level, ms)
+
     def _check_audio_errors(self):
         """Once a second: blocks the audio callback had to replace with silence (an error while
         rendering) are said in the status bar, so a silent master is never a mystery. Another
@@ -878,7 +893,7 @@ class MainWindow(QMainWindow):
         self._audio_error_note = tr(
             "Audio error: {n} blocks played as silence ({msg}). Details are in the log.",
             n=count - seen, msg=engine.last_callback_error or "?")
-        bar.showMessage(self._audio_error_note, AUDIO_ERROR_MESSAGE_MS)
+        self.notify(self._audio_error_note, "error", AUDIO_ERROR_MESSAGE_MS)
 
     def _prompt_scan_folder(self):
         folder = QFileDialog.getExistingDirectory(self, tr("Select a folder to scan"))
@@ -903,7 +918,7 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             self._warn(tr("Export library"), tr("Could not write {path}:\n{exc}", path=path, exc=exc))
             return
-        self.statusBar().showMessage(tr("Exported {n} tracks to {path}", n=len(tracks), path=path), 5000)
+        self.notify(tr("Exported {n} tracks to {path}", n=len(tracks), path=path), "done")
 
     # ---- setlist image export (DEC-58) ----------------------------------------------------
     @staticmethod
@@ -1116,7 +1131,7 @@ class MainWindow(QMainWindow):
             logger.exception("could not clear the pending update")
         current = self._app_version()
         if updater.parse_version(current) is not None and not updater.is_newer(pending, current):
-            self.statusBar().showMessage(tr("Updated to moum deck {version}.", version=current), 10000)
+            self.notify(tr("Updated to moum deck {version}.", version=current), "done")
         else:
             QMessageBox.information(
                 self, tr("Update"),
@@ -1136,7 +1151,7 @@ class MainWindow(QMainWindow):
                                     tr("Update checks are not set up in this build."))
             return
         self._update_manual = True
-        self.statusBar().showMessage(tr("Checking for updates..."), 3000)
+        self.notify(tr("Checking for updates..."), "info")
         self._update_checker.start(repo, self._app_version())
 
     def _on_update_result(self, result):
@@ -1153,9 +1168,8 @@ class MainWindow(QMainWindow):
                 return
             self._available_release = release
             self.header.set_update_available(release.version)
-            self.statusBar().showMessage(
-                tr("moum deck {new} is available — you have {old}.", new=release.version,
-                   old=self._app_version()), 10000)
+            self.notify(tr("moum deck {new} is available — you have {old}.", new=release.version,
+                   old=self._app_version()), "warn")
             if manual:
                 self._show_update_dialog(activate=True)
             else:
@@ -1315,12 +1329,11 @@ class MainWindow(QMainWindow):
         self.header.set_recording("0:00")
         self._start_mix_video(Path(path))
         if self._mix_video is not None:
-            self.statusBar().showMessage(tr("Recording audio and video to {path}", path=path), 5000)
+            self.notify(tr("Recording audio and video to {path}", path=path), "info")
         elif not self.settings.mix_video.enabled:
-            self.statusBar().showMessage(
-                tr("Recording audio only (video is off in Rec settings): {path}", path=path), 8000)
+            self.notify(tr("Recording audio only (video is off in Rec settings): {path}", path=path), "info")
         else:                                  # the video could not start: the warning has said why
-            self.statusBar().showMessage(tr("Recording to {path}", path=path), 5000)
+            self.notify(tr("Recording to {path}", path=path), "info")
 
     # ---- partner PC: a second moum deck on the same network (gear menu > Partner PC...) ------
     def _partner_display_name(self) -> str:
@@ -1340,7 +1353,7 @@ class MainWindow(QMainWindow):
         try:
             service.start()
         except OSError as exc:
-            self.statusBar().showMessage(tr("Partner PC could not start: {exc}", exc=exc), 8000)
+            self.notify(tr("Partner PC could not start: {exc}", exc=exc), "error")
             return
         self._partner = service
         self.header.set_partner("searching", tr("Partner PC: looking for another moum deck"))
@@ -1481,7 +1494,7 @@ class MainWindow(QMainWindow):
             self.header.set_partner("connected", tr("Partner PC: connected to {name}", name=ev["peer_name"]))
             if dlg is not None:
                 dlg.set_connected(ev["peer_name"])
-            self.statusBar().showMessage(tr("Connected to partner PC {name}", name=ev["peer_name"]), 5000)
+            self.notify(tr("Connected to partner PC {name}", name=ev["peer_name"]), "done")
         elif kind == "disconnected":
             self._partner_name_now = ""
             self.partner_strip.set_link(None)
@@ -1490,7 +1503,7 @@ class MainWindow(QMainWindow):
                                     tr("Partner PC: looking for another moum deck"))
             if dlg is not None:
                 dlg.set_connected(None)
-            self.statusBar().showMessage(tr("Partner PC disconnected: {reason}", reason=ev.get("reason", "")), 6000)
+            self.notify(tr("Partner PC disconnected: {reason}", reason=ev.get("reason", "")), "warn")
         elif kind == "audio_mode":
             self.partner_strip.set_receiving(ev["mode"] == "receive")
             if dlg is not None:
@@ -1500,7 +1513,7 @@ class MainWindow(QMainWindow):
         elif kind == "rtt":
             self.partner_strip.set_link(self._partner_name_now, ev["rtt_ms"])
         elif kind == "error":
-            self.statusBar().showMessage(tr("Partner PC: {msg}", msg=ev["message"]), 8000)
+            self.notify(tr("Partner PC: {msg}", msg=ev["message"]), "error")
             if dlg is not None:
                 dlg.set_status(tr("Partner PC: {msg}", msg=ev["message"]))
 
@@ -1614,9 +1627,8 @@ class MainWindow(QMainWindow):
                 self._announce_when_written(path, announce)
             else:
                 written = recorder.wait_closed(path, timeout=0)
-                self.statusBar().showMessage(
-                    (tr("Recording saved: {path}", path=path) if written else tr("Writing the recording to disk..."))
-                    + "  " + tr("Finishing the video..."), 8000)
+                self.notify((tr("Recording saved: {path}", path=path) if written else tr("Writing the recording to disk..."))
+                    + "  " + tr("Finishing the video..."), "done" if written else "info")
                 self._finishing_videos.append(video)
                 wav = Path(path)
                 emit = self._relay.mix_video_done.emit
@@ -1627,10 +1639,10 @@ class MainWindow(QMainWindow):
         """The audio-only "saved" message and note, once the file is really closed: a slow disk can
         still be writing it after stop() returned. Checks again a little later until it is."""
         if not self.audio_engine.recorder.wait_closed(path, timeout=0):
-            self.statusBar().showMessage(tr("Writing the recording to disk..."), 2000)
+            self.notify(tr("Writing the recording to disk..."), "info")
             QTimer.singleShot(SAVED_POLL_MS, self, lambda: self._announce_when_written(path, announce))
             return
-        self.statusBar().showMessage(tr("Recording saved (audio only): {path}", path=path), 8000)
+        self.notify(tr("Recording saved (audio only): {path}", path=path), "done")
         if announce:
             self._show_recording_saved(path)
 
@@ -1644,7 +1656,7 @@ class MainWindow(QMainWindow):
                 self._warn(tr("Mix video"), tr("The video could not be made (the audio recording is fine):\n{exc}",
                                                exc=error))
         else:
-            self.statusBar().showMessage(tr("Video saved: {path}", path=path), 8000)
+            self.notify(tr("Video saved: {path}", path=path), "done")
             if wav_path is not None and announce:
                 self._show_recording_saved(wav_path, path)
 
@@ -1660,14 +1672,14 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001 - a picture problem must never reach the audio or the UI tick
                 logger.exception("mix video tick failed")
             if self._mix_video.error:
-                self.statusBar().showMessage(tr("Mix video stopped: {msg}", msg=self._mix_video.error), 5000)
+                self.notify(tr("Mix video stopped: {msg}", msg=self._mix_video.error), "warn")
         problems = []
         if recorder.dropped_blocks:
             problems.append(tr("dropped {n} blocks", n=recorder.dropped_blocks))
         if recorder.write_error:
             problems.append(tr("error: {msg}", msg=recorder.write_error))
         if problems:
-            self.statusBar().showMessage(tr("Recording: {problems}", problems=", ".join(problems)), 2000)
+            self.notify(tr("Recording: {problems}", problems=", ".join(problems)), "warn")
 
     def _wire_deck_widget(self, deck_id: str, dw: DeckWidget):
         deck = self.audio_engine.mixer.decks[deck_id]
@@ -1731,7 +1743,7 @@ class MainWindow(QMainWindow):
                 self.library_widget.move_selection(1)
                 track = self.library_widget.selected_track()
             if track is None:
-                self.statusBar().showMessage(tr("No track to load - the list is empty"), 3000)
+                self.notify(tr("No track to load - the list is empty"), "warn")
                 return
             self._on_load_to_deck(track, deck_id)
 
@@ -1867,7 +1879,7 @@ class MainWindow(QMainWindow):
         if idx in deck.hot_cues:
             deck.delete_hot_cue(idx)
             self._persist_deck_cues_and_loop(deck_id)
-            self.statusBar().showMessage(tr("Hot cue {n} deleted", n=idx), 2500)
+            self.notify(tr("Hot cue {n} deleted", n=idx), "info")
 
     def _drag_hotcue(self, deck_id: str, idx: int, sec: float, snap: bool):
         deck = self.audio_engine.mixer.decks[deck_id]
@@ -1879,7 +1891,7 @@ class MainWindow(QMainWindow):
             return
         idx = idx or deck.first_free_hot_cue()
         if idx is None:
-            self.statusBar().showMessage(tr("All 8 hot cues are in use - delete one first"), 3000)
+            self.notify(tr("All 8 hot cues are in use - delete one first"), "warn")
             return
         if deck.set_hot_cue_at(idx, sec, snap=deck.quantize):
             self._persist_deck_cues_and_loop(deck_id)
@@ -1949,7 +1961,7 @@ class MainWindow(QMainWindow):
         state = tr("{label} connected", label=label) if connected else tr("disconnected")
         logger.info("%s: %s", slot_key, state)
         # F-01/F-02 error handling: playback continues regardless; this is UI feedback only.
-        self.statusBar().showMessage(f"{slot_key}: {state}", 5000)
+        self.notify(f"{slot_key}: {state}", "done" if connected else "warn")
         self._update_controller_indicators()
 
     def _update_controller_indicators(self):
@@ -2015,7 +2027,7 @@ class MainWindow(QMainWindow):
         self._init_local_library_sources()
         self._report_library_problems()
         self._refresh_library_view()
-        self.statusBar().showMessage(tr("The library is open now: changes are saved again."), 8000)
+        self.notify(tr("The library is open now: changes are saved again."), "done")
 
     def _report_library_problems(self):
         """Tell the user about a library database that was damaged / unreadable (and what was
@@ -2165,7 +2177,7 @@ class MainWindow(QMainWindow):
     def _begin_job(self, kind: str, text: str, source_id: int | None = None) -> bool:
         """Claim the single job slot and show the gauge. Returns False if one is running."""
         if self._job_kind is not None:
-            self.statusBar().showMessage(tr("Another library task is still running - wait or cancel it."), 4000)
+            self.notify(tr("Another library task is still running - wait or cancel it."), "warn")
             return False
         self._job_kind = kind
         self._job_source_id = source_id
@@ -2253,25 +2265,23 @@ class MainWindow(QMainWindow):
                 if skipped:
                     # the user's own folder may be called _Original: say that it was left out
                     message += tr(" - skipped {k} _original folder(s) (moum player's spare copies)", k=skipped)
-                self.statusBar().showMessage(message, 8000)
+                self.notify(message, "done")
                 if not cancelled:
                     self._offer_original_cleanup()
         elif kind in ("retag", "rescan"):
             n = result.updated
-            self.statusBar().showMessage(
-                tr("Tag update cancelled: {n} tracks", n=n) if cancelled else tr("Tag update finished: {n} tracks", n=n), 6000)
+            self.notify(tr("Tag update cancelled: {n} tracks", n=n) if cancelled else tr("Tag update finished: {n} tracks", n=n), "info" if cancelled else "done")
             if kind == "rescan" and result.failed:
                 self._schedule_rescan_retry()
         elif kind == "import":
             n = result.imported
-            self.statusBar().showMessage(
-                tr("Import cancelled: {n} tracks", n=n) if cancelled else tr("Import finished: {n} tracks", n=n), 6000)
+            self.notify(tr("Import cancelled: {n} tracks", n=n) if cancelled else tr("Import finished: {n} tracks", n=n), "info" if cancelled else "done")
         elif kind == "analyze":
             n = result.analyzed
             msg = (tr("Analysis cancelled: {n} analysed", n=n) if cancelled else tr("Analysis finished: {n} analysed", n=n))
             if result.failed:
                 msg += tr(", {k} failed", k=len(result.failed))
-            self.statusBar().showMessage(msg, 8000)
+            self.notify(msg, "warn" if result.failed else "done")
             if result.failed:
                 names = "\n".join(n for n, _ in result.failed[:10])
                 self._warn(tr("Analysis"),
@@ -2438,12 +2448,11 @@ class MainWindow(QMainWindow):
                         folder, source_id, left, DEFERRED_SCAN_RETRY_DELAY_MS // 1000)
             QTimer.singleShot(DEFERRED_SCAN_RETRY_DELAY_MS, self,
                               lambda: self._on_deferred_scan_retry(folder, source_id, left))
-            self.statusBar().showMessage(tr(
+            self.notify(tr(
                 "Scan stopped part way ({k} file(s) left) because another app is using the library; "
-                "moum deck tries again shortly: {path}", k=left, path=folder), 15000)
+                "moum deck tries again shortly: {path}", k=left, path=folder), "warn")
             return
-        self.statusBar().showMessage(
-            tr("Scan stopped part way: {n} added/updated, {k} left for later", n=n, k=left), 10000)
+        self.notify(tr("Scan stopped part way: {n} added/updated, {k} left for later", n=n, k=left), "warn")
         self._warn(tr("Scan"), tr(
             "Another app (such as moum player) kept the library busy for too long, so {n} file(s) in "
             "this folder were not read:\n{path}\n\nOnce that app has finished, open Settings > Library "
@@ -2476,7 +2485,7 @@ class MainWindow(QMainWindow):
         if not Path(folder).is_dir():
             self._deferred_scan_due.pop(0)
             logger.info("not scanning %s again: the folder is not there now", folder)
-            self.statusBar().showMessage(tr("Scan stopped part way: {k} file(s) left", k=left), 10000)
+            self.notify(tr("Scan stopped part way: {k} file(s) left", k=left), "warn")
             self._warn(tr("Scan"), tr(
                 "{n} file(s) in this folder were not read because another app (such as moum player) kept "
                 "the library busy, and the folder cannot be found now (a drive may have been removed):"
@@ -2486,7 +2495,7 @@ class MainWindow(QMainWindow):
         if self._on_scan_folder(folder, source_id=source_id):
             self._deferred_scan_due.pop(0)
             logger.info("scanning %s (source %s) again after a long lock", folder, source_id)
-            self.statusBar().showMessage(tr("Scanning a folder again: {path}", path=folder), 6000)
+            self.notify(tr("Scanning a folder again: {path}", path=folder), "info")
 
     def _check_external_sources(self):
         """Scan the next folder another app (moum player) added to library_sources - only that
@@ -2514,7 +2523,7 @@ class MainWindow(QMainWindow):
         logger.info("scanning folder %s registered by another app (source %s)", row["path"], row["id"])
         self._source_check_due = True            # look for the next one after this scan
         if self._on_scan_folder(library_sources.canonical_folder(row["path"]), source_id=row["id"]):
-            self.statusBar().showMessage(tr("Scanning a folder another app added: {path}", path=row["path"]), 6000)
+            self.notify(tr("Scanning a folder another app added: {path}", path=row["path"]), "info")
 
     def _refresh_library_view_keep_scroll(self):
         bar = self.library_widget.table.verticalScrollBar()
@@ -2607,8 +2616,8 @@ class MainWindow(QMainWindow):
         if src is None or not src.path:
             return
         if not src.available:
-            self.statusBar().showMessage(tr("{path} was not found - plug the drive in or remove this source.",
-                                            path=src.path), 5000)
+            self.notify(tr("{path} was not found - plug the drive in or remove this source.",
+                                            path=src.path), "warn")
             return
         if src.kind == library_sources.KIND_FOLDER:
             # the row may hold moum player's lower-cased spelling; track paths need the real one
@@ -2647,7 +2656,7 @@ class MainWindow(QMainWindow):
         """Settings > Library > Remove: stop loading a source. Its tracks leave the library
         (and playlists / history / saved cues with them); the music files are not touched."""
         if self._job_kind is not None:
-            self.statusBar().showMessage(tr("Another library task is still running - wait or cancel it."), 4000)
+            self.notify(tr("Another library task is still running - wait or cancel it."), "warn")
             return
         store, _ = self.library.stores["local"]
         plan = library_sources.plan_removal(store, source_id)
@@ -2668,8 +2677,7 @@ class MainWindow(QMainWindow):
         self._refresh_library_view()
         if self.settings_page is not None:
             self.settings_page.refresh_library()
-        self.statusBar().showMessage(
-            trn("Removed {n} track from the library", "Removed {n} tracks from the library", len(plan.remove_ids)), 5000)
+        self.notify(trn("Removed {n} track from the library", "Removed {n} tracks from the library", len(plan.remove_ids)), "done")
 
     def _detach_removed_tracks(self, removed_ids: set[int]):
         """Decks keep playing a track whose library row was just removed (the audio is in
@@ -2789,8 +2797,7 @@ class MainWindow(QMainWindow):
         gone = {t.id for t in tracks}
         store.set_playlist_tracks(playlist_id, [tid for tid in playlist.track_ids if tid not in gone])
         self._refresh_library_view_keep_scroll()
-        self.statusBar().showMessage(
-            tr('Removed {n} track(s) from "{name}"', n=len(gone & set(playlist.track_ids)), name=playlist.name), 4000)
+        self.notify(tr('Removed {n} track(s) from "{name}"', n=len(gone & set(playlist.track_ids)), name=playlist.name), "done")
 
     def _on_playlist_selected(self, playlist_id):
         self._selected_playlist_id = playlist_id
@@ -2873,9 +2880,8 @@ class MainWindow(QMainWindow):
         playlist = store.get_playlist(playlist_id) if playlist_id is not None else None
         if playlist is None or playlist.origin != "player":
             return False
-        self.statusBar().showMessage(
-            tr('"{name}" comes from moum player - edit it there, or duplicate it to edit a copy here.',
-               name=playlist.name), 6000)
+        self.notify(tr('"{name}" comes from moum player - edit it there, or duplicate it to edit a copy here.',
+               name=playlist.name), "warn")
         return True
 
     def _offer_original_cleanup(self):
@@ -2918,7 +2924,7 @@ class MainWindow(QMainWindow):
         store.delete_tracks(ids)
         self._detach_removed_tracks(set(ids))
         self._refresh_library_view_keep_scroll()
-        self.statusBar().showMessage(tr("Took {n} track(s) in _original folders out of the library", n=len(found)), 6000)
+        self.notify(tr("Took {n} track(s) in _original folders out of the library", n=len(found)), "done")
 
     def _on_rename_playlist_requested(self, playlist_id, name: str):
         if self._is_player_playlist(playlist_id):
@@ -2990,7 +2996,7 @@ class MainWindow(QMainWindow):
                 msg += tr(" (the rest were already there or are on a USB drive)")
         if fresh:
             self._refresh_library_view_keep_scroll()
-        self.statusBar().showMessage(msg, 4000)
+        self.notify(msg, "done" if fresh else "warn")
         return len(fresh)
 
     def _target_playlist_id(self):
@@ -3018,12 +3024,11 @@ class MainWindow(QMainWindow):
         resolved = getattr(deck, "_resolved_track", None)
         letter = theme.DECK_LETTERS[deck_id]
         if deck.track is None or resolved is None:
-            self.statusBar().showMessage(tr("Deck {letter} has no track loaded to add to a playlist", letter=letter), 3000)
+            self.notify(tr("Deck {letter} has no track loaded to add to a playlist", letter=letter), "warn")
             return
         if resolved.store_key != "local":
-            self.statusBar().showMessage(
-                tr('"{title}" is on a USB drive - playlists only hold tracks from this computer',
-                   title=resolved.track.title), 4000)
+            self.notify(tr('"{title}" is on a USB drive - playlists only hold tracks from this computer',
+                   title=resolved.track.title), "warn")
             return
         self._add_tracks_to_playlist([resolved.track],
                                      self._target_playlist_id() if playlist_id is None else playlist_id)
@@ -3035,19 +3040,19 @@ class MainWindow(QMainWindow):
             resolved = self.library.browse().find(track.id, track.rel_path)
         letter = theme.DECK_LETTERS[deck_id]
         if resolved is None:
-            self.statusBar().showMessage(tr('Could not find "{title}" in the library', title=track.title), 4000)
+            self.notify(tr('Could not find "{title}" in the library', title=track.title), "warn")
             return
         key = (resolved.store_key, track.id, track.rel_path)
         pending = self._loading.get(deck_id)
         if pending is not None and pending[0] == key:
             # the first request is still decoding / analysing: a second press must not start
             # a second (equally slow) job for the same file
-            self.statusBar().showMessage(tr('Still loading "{title}" to deck {letter}...', title=track.title, letter=letter), 3000)
+            self.notify(tr('Still loading "{title}" to deck {letter}...', title=track.title, letter=letter), "info")
             return
         self._load_seq += 1
         self._loading[deck_id] = (key, self._load_seq)
         # instant feedback: the first load of a new track decodes + analyses it (seconds)
-        self.statusBar().showMessage(tr('Loading "{title}" to deck {letter}...', title=track.title, letter=letter), 0)
+        self.notify(tr('Loading "{title}" to deck {letter}...', title=track.title, letter=letter), "info", 0)
         threading.Thread(target=self._load_track_worker, args=(resolved, deck_id, self._load_seq),
                          daemon=True).start()
 
@@ -3121,7 +3126,7 @@ class MainWindow(QMainWindow):
         if loaded is None or resolved is None or deck_id in self._reanalysing:
             return
         self._reanalysing.add(deck_id)
-        self.statusBar().showMessage(tr("Re-analysing the beat grid..."), 0)
+        self.notify(tr("Re-analysing the beat grid..."), "info", 0)
 
         def work():
             grid = None
@@ -3141,13 +3146,13 @@ class MainWindow(QMainWindow):
         self._reanalysing.discard(deck_id)
         deck = self.audio_engine.mixer.decks[deck_id]
         if grid is None:
-            self.statusBar().showMessage(tr("Could not re-analyse this track"), 4000)
+            self.notify(tr("Could not re-analyse this track"), "error")
             return
         if getattr(deck, "_resolved_track", None) is not resolved:
-            self.statusBar().clearMessage()          # another track was loaded meanwhile
+            self.notify("", "info")                  # another track was loaded meanwhile
             return
         deck.apply_analysed_grid(grid)
-        self.statusBar().showMessage(tr("Beat grid re-analysed: {bpm} BPM", bpm=f"{grid.bpm:.2f}"), 4000)
+        self.notify(tr("Beat grid re-analysed: {bpm} BPM", bpm=f"{grid.bpm:.2f}"), "done")
 
     def _on_track_loaded(self, deck_id: str, payload: tuple):
         loaded, beat_grid, hot_cues, loop, track, resolved, waveform, detail, token, analysed_grid = payload
@@ -3158,8 +3163,7 @@ class MainWindow(QMainWindow):
             del self._loading[deck_id]
         self._apply_loaded_track(deck_id, loaded, beat_grid, hot_cues, loop, track, resolved, waveform, detail,
                                  analysed_grid)
-        self.statusBar().showMessage(
-            tr('Loaded "{title}" to deck {letter}', title=track.title, letter=theme.DECK_LETTERS[deck_id]), 3000)
+        self.notify(tr('Loaded "{title}" to deck {letter}', title=track.title, letter=theme.DECK_LETTERS[deck_id]), "done")
 
     def _apply_loaded_track(self, deck_id, loaded, beat_grid, hot_cues, loop, track, resolved, waveform, detail=None,
                             analysed_grid=None):
@@ -3219,7 +3223,7 @@ class MainWindow(QMainWindow):
             del self._loading[deck_id]
         elif token:
             return              # a stale request failed; the newer one decides
-        self.statusBar().clearMessage()
+        self.notify("", "info")
         self._warn(tr("Load error"),
                             tr("Could not load a file into deck {letter}:\n{msg}", letter=theme.DECK_LETTERS[deck_id], msg=message))
 
@@ -3469,8 +3473,7 @@ class MainWindow(QMainWindow):
             # go back to the size that worked, and do not remember the failed one
             policy.reset(previous)
             self._apply_output_settings(auto_step=True)
-            self.statusBar().showMessage(
-                tr("Audio buffer auto-adjust failed: {exc}", exc=new_size), 10000)
+            self.notify(tr("Audio buffer auto-adjust failed: {exc}", exc=new_size), "error")
             return
         for c in self.settings.controllers:
             key = auto_buffer.device_key(c.audio_device_name or None, c.audio_hostapi_name)
@@ -3533,7 +3536,7 @@ class MainWindow(QMainWindow):
                 self.audio_engine.configure_outputs(configs)
             except Exception as exc:  # noqa: BLE001 - F-14 error handling: notify, don't crash
                 if auto_step:    # automatic adjustment: no dialog, just say so
-                    self.statusBar().showMessage(tr("Audio buffer auto-adjust failed: {exc}", exc=exc), 10000)
+                    self.notify(tr("Audio buffer auto-adjust failed: {exc}", exc=exc), "error")
                     return False
                 self._warn(tr("Audio output"), tr("Could not open the output device:\n{exc}", exc=exc))
                 return False
@@ -3542,9 +3545,8 @@ class MainWindow(QMainWindow):
                 self._auto_policy.reset()
             if auto_step:
                 size = self._auto_policy.current
-                self.statusBar().showMessage(
-                    tr("Audio buffer auto-adjusted to {size} ({ms} ms)", size=size,
-                       ms=f"{size / self.audio_engine.samplerate * 1000:.1f}"), 8000)
+                self.notify(tr("Audio buffer auto-adjusted to {size} ({ms} ms)", size=size,
+                       ms=f"{size / self.audio_engine.samplerate * 1000:.1f}"), "done")
                 return True
             if self.audio_engine.monitor_errors:
                 # Kept separate from the main-output error above: a broken monitor/cue
@@ -3559,15 +3561,13 @@ class MainWindow(QMainWindow):
                          "this kind of stream - try the same device under WASAPI or MME/DirectSound instead).")
                 )
             if default_used:
-                self.statusBar().showMessage(
-                    tr("No output device selected for the master controller - playing through the "
-                       "system default output. Pick the device in Preferences."), 15000)
+                self.notify(tr("No output device selected for the master controller - playing through the "
+                       "system default output. Pick the device in Preferences."), "warn")
             notes = getattr(self.audio_engine, "monitor_notes", {})
             if notes:
                 # the saved host API failed but the same device opened through another one:
                 # nothing to fix, just say which one is in use
-                self.statusBar().showMessage(
-                    tr("Monitor/cue output: {notes}", notes="; ".join(notes.values())), 15000)
+                self.notify(tr("Monitor/cue output: {notes}", notes="; ".join(notes.values())), "warn")
         return True
 
     def closeEvent(self, event):  # noqa: N802 - Qt override
