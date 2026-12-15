@@ -152,13 +152,11 @@ def main() -> int:
     splash.set_status("Opening library...")
     splash.set_progress(0.5)
     if not settings_path().exists():
-        # a fresh install follows the OS language once (Japanese -> "ja"); later it is the
-        # user's choice in Settings > Appearance
+        # a fresh install starts dark and follows the OS language once (Japanese -> "ja");
+        # later both are the user's choice in Settings > Appearance
         from .config import AppSettings
         from .ui.i18n import system_language
-        first = AppSettings()
-        first.ui_language = system_language()
-        first.save()
+        AppSettings.first_run(system_language()).save()
     window = MainWindow(defer_warnings=True)
     # did the shared library open, or is a temporary in-memory one in use?
     try:

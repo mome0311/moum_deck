@@ -164,6 +164,8 @@ def default_recording_dir() -> Path:
     return Path.home() / "Music" / "moum deck recordings"
 
 
+FIRST_RUN_THEME = "dark"     # a fresh install starts dark (the user's request, 2026-12-15)
+
 UI_SCALES = (0.7, 0.8, 0.9, 1.0, 1.1, 1.25)
 
 
@@ -206,8 +208,9 @@ class AppSettings:
     # Main screen layout (v4 handoff): "columns" (1a) or "rows" (1b), and 2 or 4 decks.
     ui_layout: str = "columns"
     deck_count: int = 2
-    # Colour theme: "light" (default - existing users keep the paper look) or "dark"
-    # (club-friendly); anything else loads as "light". See ui/theme.py.
+    # Colour theme: "light" (the paper look) or "dark" (club-friendly); anything else loads
+    # as "light". A fresh install starts dark (first_run_settings); a settings file written
+    # before that keeps the theme it has, so nobody's choice is switched. See ui/theme.py.
     ui_theme: str = "light"
     # Interface language: "en" (default; existing users keep it) or "ja". A fresh install
     # (no settings file yet) follows the OS language once - see main.py / ui/i18n.py.
@@ -277,6 +280,15 @@ class AppSettings:
 
     def effective_recording_dir(self) -> Path:
         return Path(self.recording_dir) if self.recording_dir else default_recording_dir()
+
+    @classmethod
+    def first_run(cls, ui_language: str = "en") -> "AppSettings":
+        """The settings a fresh install starts with (no settings file yet): dark theme, and
+        the OS language once. Later both are the user's choice in Settings > Appearance."""
+        first = cls()
+        first.ui_theme = FIRST_RUN_THEME
+        first.ui_language = ui_language
+        return first
 
     @classmethod
     def load(cls) -> "AppSettings":

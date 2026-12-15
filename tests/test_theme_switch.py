@@ -89,6 +89,33 @@ def test_ui_theme_default_light_and_persisted():
     assert AppSettings.load().ui_theme == "light"
 
 
+def test_a_fresh_install_starts_dark_and_an_existing_choice_is_kept(tmp_path):
+    import json
+
+    from moum_deck.library.paths import settings_path
+    first = AppSettings.first_run("ja")
+    assert first.ui_theme == "dark" and first.ui_language == "ja"
+    first.save()
+    assert AppSettings.load().ui_theme == "dark"
+    path = settings_path()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["ui_theme"] = "light"                      # someone who picked (or has always had) light
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert AppSettings.load().ui_theme == "light"
+    del data["ui_theme"]                            # a file from before the dark theme existed
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert AppSettings.load().ui_theme == "light"
+
+
+def test_the_first_start_writes_the_first_run_settings():
+    # main() writes these when there is no settings file, before the window reads them
+    import inspect
+
+    from moum_deck import main as entry
+    src = inspect.getsource(entry.main)
+    assert "AppSettings.first_run(" in src and "settings_path().exists()" in src
+
+
 # ---- live switching -------------------------------------------------------------------------
 def _light_only_hexes() -> set[str]:
     light = {v.lower() for v in theme.LIGHT.values()} | {c.lower() for c in theme.LIGHT_CUE}
