@@ -803,20 +803,32 @@ class LibraryStore:
         finally:
             self._lock.release()
 
-    def commit_side_write(self, side: sqlite3.Connection, absorb: bool, wait: float = 0.05) -> bool:
-        """Commit `side` (a connection from open_side_connection). With `absorb`, the change
-        poll is told about this commit so it does not reload everything for our own write: the
-        shared connection's data_version is read again right after the commit, under the store's
-        lock (taken before the commit, so no other commit of ours slips in). True when it was
-        absorbed; False means the next poll reloads as for an outside change (always safe)."""
-        if not absorb or self.closed or not self._lock.acquire(timeout=wait):
-            side.commit()
+    def commit_side_write(self, side: sqlite3.Connection, absorb: bool, wait: float = 0.2) -> bool:
+        """Commit `side` (a connection from open_side_connection, inside its write
+        transaction). With `absorb`, the change poll is told about this commit so it does not
+        reload everything for our own write. The commit comes first and the store's lock after
+        it, so this never holds the write lock while waiting for the store's lock (moum deck's
+        own writes take them the other way round). Absorbed only when nobody else committed
+        since ours: `side`'s data_version (it moves for every other connection's commit, the
+        shared one's included) is the same after reading the shared connection's as it was
+        just before our commit. True when absorbed; False means the next poll reloads as for
+        an outside change (always safe)."""
+        before = None
+        if absorb:
+            try:
+                before = side.execute("PRAGMA data_version").fetchone()[0]   # nobody else can commit now
+            except sqlite3.Error:
+                before = None
+        side.commit()
+        if before is None or self.closed or not self._lock.acquire(timeout=wait):
             return False
         try:
-            side.commit()
             if self.closed:
                 return False
-            self._data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            if side.execute("PRAGMA data_version").fetchone()[0] != before:
+                return False             # another commit came after ours: the poll must see it
+            self._data_version = version
             return True
         except sqlite3.Error:
             return False

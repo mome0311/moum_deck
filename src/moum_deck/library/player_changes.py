@@ -41,6 +41,9 @@ logger = logging.getLogger(__name__)
 
 BATCH_ROWS = 500
 BATCH_SECONDS = 0.1          # one transaction stops after this much work (the rest: next batch)
+# between batches the write lock is let go this long, so a write of moum deck's own (it waits in
+# SQLite's busy handler, which retries every few to 100 ms) gets its turn in a big hand-over
+BATCH_PAUSE = 0.15
 KEEP_MISSING_TRACK_DAYS = 30
 KEEP_UNKNOWN_KIND_DAYS = 90
 MAX_VALUE_BYTES = 1_000_000
@@ -106,6 +109,24 @@ class PathIndex:
             track_id = self._folded.get(fold_path(rel_path))
         return track_id
 
+    def lookup_many(self, conn, rel_paths: list[str]) -> list[int | None]:
+        """lookup() for a whole list (a playlist): the exact paths in a few IN (...) reads of
+        500 instead of one read per path, so a 10,000-track playlist holds the write lock for
+        a fraction of the time."""
+        exact: dict[str, int] = {}
+        wanted = list(dict.fromkeys(p for p in rel_paths if p))
+        for i in range(0, len(wanted), 500):
+            part = wanted[i:i + 500]
+            exact.update(conn.execute(f"SELECT rel_path, id FROM tracks WHERE rel_path IN ({','.join('?' * len(part))})",
+                                      part).fetchall())
+        out: list[int | None] = []
+        for rel in rel_paths:
+            tid = exact.get(rel) if rel else None
+            if tid is None and rel:
+                tid = self.lookup(conn, rel)       # the folded spelling (Windows), or None
+            out.append(tid)
+        return out
+
 
 class _Invalid(Exception):
     """A row moum deck will never be able to use: logged and deleted."""
@@ -161,12 +182,17 @@ def apply_batch(store: LibraryStore, after_id: int = 0, now: datetime | None = N
     paths = paths or PathIndex()
     try:
         cur = conn.cursor()
+        # Is an outside change waiting for the poll? Asked before the write lock (the store's
+        # lock is never taken while this connection holds the write lock, so moum deck's own
+        # writes, which hold the store's lock while they wait for the write lock, never wait
+        # on us twice). A commit by anyone between the question and BEGIN IMMEDIATE moves this
+        # connection's data_version, and then our commit is not absorbed (the poll reloads).
+        side_version = _data_version(conn)
+        clean = store.data_version_unchanged()
         cur.execute("BEGIN IMMEDIATE")
         changes_before = conn.total_changes
         try:
-            # while this connection holds the write lock nobody else can commit: a poll value
-            # equal to the store's last one means no outside change is waiting to be seen
-            clean = store.data_version_unchanged()
+            clean = clean and side_version is not None and _data_version(conn) == side_version
             started = time.monotonic()
             rows = cur.execute(
                 "SELECT id, kind, rel_path, value, requested_at FROM player_changes "
@@ -220,8 +246,16 @@ def apply_batch(store: LibraryStore, after_id: int = 0, now: datetime | None = N
     return result
 
 
+def _data_version(conn: sqlite3.Connection) -> int | None:
+    try:
+        return conn.execute("PRAGMA data_version").fetchone()[0]
+    except sqlite3.Error:
+        return None
+
+
 def apply_all(store: LibraryStore, now: datetime | None = None, limit: int = BATCH_ROWS, *,
-              should_stop: Callable[[], bool] | None = None, refresh_cache: bool = True) -> BatchResult:
+              should_stop: Callable[[], bool] | None = None, refresh_cache: bool = True,
+              pause: float = BATCH_PAUSE) -> BatchResult:
     """One pass: every batch in a row on one side connection and one PathIndex. The window
     runs it on a worker thread with refresh_cache=False and patches the cached tracks on its
     own thread (refresh_cached_tracks) when the pass is over."""
@@ -238,6 +272,13 @@ def apply_all(store: LibraryStore, now: datetime | None = None, limit: int = BAT
             if not part.full or part.last_id <= after or (should_stop and should_stop()):
                 break
             after = part.last_id
+            end = time.monotonic() + pause          # let go of the write lock for a moment
+            while time.monotonic() < end:
+                if should_stop and should_stop():
+                    break
+                time.sleep(min(0.03, max(0.0, end - time.monotonic())))
+            if should_stop and should_stop():
+                break
     finally:
         conn.close()
     if refresh_cache and total.rating_track_ids:
@@ -310,8 +351,7 @@ def _apply_row(store: LibraryStore, cur, row, now: datetime, result: BatchResult
         raise _Invalid(f"more than {MAX_PLAYLIST_TRACKS} tracks")
     ids: list[int] = []
     seen: set[int] = set()
-    for rel in tracks:
-        tid = paths.lookup(cur, rel)
+    for tid in paths.lookup_many(cur, tracks):
         if tid is not None and tid not in seen:       # a track the deck lacks is left out
             seen.add(tid)
             ids.append(tid)

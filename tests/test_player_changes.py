@@ -181,6 +181,13 @@ def test_a_row_that_raises_is_rolled_back_alone(lib, monkeypatch):
             raise sqlite3.OperationalError("disk I/O error")
         return real(conn, rel)
     monkeypatch.setattr(pc, "exact_track_id", flaky)
+    real_many = pc.PathIndex.lookup_many
+
+    def flaky_many(self, conn, rels):             # a playlist looks its paths up in one go
+        if any(r.endswith("a.flac") for r in rels):
+            raise sqlite3.OperationalError("disk I/O error")
+        return real_many(self, conn, rels)
+    monkeypatch.setattr(pc.PathIndex, "lookup_many", flaky_many)
     r = pc.apply_all(store, now=NOW)
     assert (r.invalid, r.applied) == (1, 1)
     assert store.list_playlists() == []           # nothing of the failed row stays
@@ -504,3 +511,122 @@ def test_main_window_stays_responsive_while_moum_player_writes(qapp, tmp_path):
             player.execute("ROLLBACK")
             player.close()
         _close(w)
+
+
+def _many_ratings(store, db, music, n):
+    c = sqlite3.connect(db, timeout=5.0)
+    try:
+        c.execute("BEGIN")
+        c.executemany("INSERT INTO tracks (rel_path, title, added_at) VALUES (?, ?, ?)",
+                      [(str(music / f"m{i}.flac"), f"m{i}", "2026-01-01") for i in range(n)])
+        c.executemany("INSERT INTO player_changes (kind, rel_path, value, requested_at, source) "
+                      "VALUES ('rating', ?, '3', ?, 'player')",
+                      [(str(music / f"m{i}.flac"), STAMP) for i in range(n)])
+        c.commit()
+    finally:
+        c.close()
+    store.poll_external_change()
+
+
+def test_a_deck_write_gets_in_between_the_batches_of_a_long_pass(lib, monkeypatch):
+    """A big hand-over runs batch after batch; each batch lets go of the write lock for a
+    moment, so moum deck's own write (a grid, a history row) waits for one batch, not the pass."""
+    import threading
+    store, db, music = lib
+    _many_ratings(store, db, music, 1500)
+    real = pc._apply_row
+
+    def slow_row(*a, **kw):                    # a busy machine: every batch holds the write
+        time.sleep(0.002)                      # lock for its whole BATCH_SECONDS
+        return real(*a, **kw)
+    monkeypatch.setattr(pc, "_apply_row", slow_row)
+    a_id = _id(store, music, "a")
+    out, waits = {}, []
+    t = threading.Thread(target=lambda: out.setdefault("r", pc.apply_all(store, now=NOW, limit=50,
+                                                                         refresh_cache=False)))
+    t.start()
+    time.sleep(0.1)
+    while t.is_alive() and len(waits) < 8:
+        started = time.monotonic()
+        store.update_track_fields(a_id, comment=str(started))
+        waits.append(time.monotonic() - started)
+        time.sleep(0.02)
+    t.join(60)
+    assert out["r"].applied == 1500
+    assert max(waits) < 0.5, waits             # one batch at most, never the whole pass
+    assert len(waits) >= 4                     # the pass was long enough to measure
+
+
+def test_our_commit_never_waits_for_the_store_lock_while_holding_the_write_lock(lib, monkeypatch):
+    """moum deck's own writes hold the store's lock while they wait for the write lock; a pass
+    that held the write lock while it waited for the store's lock would make them wait twice."""
+    store, db, music = lib
+    _add(db, "rating", str(music / "a.flac"), "5")
+    store.poll_external_change()
+    real = store._lock
+    seen = []
+
+    def write_lock_free() -> bool:
+        probe = sqlite3.connect(db, timeout=0, isolation_level=None)
+        try:
+            probe.execute("BEGIN IMMEDIATE")
+            probe.execute("ROLLBACK")
+            return True
+        except sqlite3.OperationalError:
+            return False
+        finally:
+            probe.close()
+
+    class Watch:
+        def acquire(self, *a, **kw):
+            seen.append(write_lock_free())
+            return real.acquire(*a, **kw)
+
+        def release(self):
+            real.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+    monkeypatch.setattr(store, "_lock", Watch())
+    r = pc.apply_all(store, now=NOW, refresh_cache=False)
+    monkeypatch.setattr(store, "_lock", real)
+    assert r.applied == 1 and r.own_commit_absorbed
+    assert seen and all(seen), seen
+
+
+def test_a_commit_right_after_ours_is_not_absorbed(lib, monkeypatch):
+    """moum player commits after our commit but before we tell the poll: the poll must still
+    see that commit (a full reload), so ours is not absorbed."""
+    import sys
+    store, db, music = lib
+    _add(db, "rating", str(music / "a.flac"), "5")
+    store.poll_external_change()
+    real = store._lock
+    done = []
+
+    class Sneak:
+        def acquire(self, *a, **kw):
+            if not done and sys._getframe(1).f_code.co_name == "commit_side_write":
+                done.append(1)
+                _add(db, "rating", str(music / "b.flac"), "2")     # lands between the two
+            return real.acquire(*a, **kw)
+
+        def release(self):
+            real.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            self.release()
+    monkeypatch.setattr(store, "_lock", Sneak())
+    r = pc.apply_all(store, now=NOW, refresh_cache=False)
+    monkeypatch.setattr(store, "_lock", real)
+    assert done and r.applied == 1
+    assert not r.own_commit_absorbed
+    assert store.poll_external_change()                     # moum player's row is seen
