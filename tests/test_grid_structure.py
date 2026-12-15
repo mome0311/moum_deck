@@ -46,6 +46,10 @@ def _beat_err_ms(grid, truth) -> float:
     (lambda: gc.dnb_halftime(bpm=156.0, seed=74), 156.0),  # just under 160: stays 156, not 78
     (lambda: gc.dnb_halftime(bpm=158.0, seed=75), 158.0),
     (lambda: gc.kick13_snare3(bpm=157.0, seed=76), 157.0),
+    (lambda: gc.boom_bap_noisy_snare(), 88.0),             # a noise snare on a quiet floor is not a kick: not 176
+    (lambda: gc.boom_bap_noisy_snare(bpm=84.0, seed=82), 84.0),
+    (lambda: gc.boom_bap_noisy_snare(bpm=90.0, seed=83), 90.0),
+    (lambda: gc.boom_bap_noisy_snare(bpm=86.0, seed=84, bass=True), 86.0),
 ])
 def test_tempo_octave(make, bpm):
     x, sr, truth = make()

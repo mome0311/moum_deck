@@ -495,6 +495,29 @@ def boom_bap_808(bpm=88.0, seed=71, dur=80.0):
     return s.render(reverb=0.1), SR, s.truth(f"hip-hop {bpm:g}（808 のキック 1・3、低いスネア）", "ブーンバップ")
 
 
+def snare_noise(rng, gain=1.0):
+    """A snare that is mostly broadband noise (white, with all of its low end): about 25 dB under
+    a sub kick in the 30-90 Hz band, but a large jump from a quiet floor."""
+    n = int(SR * 0.25)
+    return (rng.standard_normal(n) * _env(n, 0.07) * 0.35 * gain).astype(np.float32)
+
+
+def boom_bap_noisy_snare(bpm=88.0, seed=81, dur=80.0, bass=False):
+    """Hip-hop: sub kick on 1 and 3, white-noise snare on 2 and 4, no bass line (a quiet floor)."""
+    s = Song(dur, bpm, seed, jitter_ms=4.0, start=0.3)
+    N = s.nbeats()
+    k, sn = kick_808(s.rng, 1.0), snare_noise(s.rng, 1.0)
+    for i in range(N):
+        b = s.beat_no(i)
+        if b in (0, 2):
+            s.put(k, s.t_of(i))
+        if b in (1, 3):
+            s.put(sn, s.t_of(i))
+        s.put(hat(s.rng, 0.6), s.t_of(i, 0.5))
+    s.chords(0, N, gain=0.03, bass=bass)
+    return s.render(), SR, s.truth(f"hip-hop {bpm:g}（ノイズのスネア・ベースなし）", "ブーンバップ")
+
+
 # Genre cases added for the bar-phase / octave rules (kept apart from TRACKS and CHECK).
 GENRES = [
     lambda: kick_bar_only(),
@@ -515,4 +538,8 @@ GENRES = [
     lambda: dnb_halftime(bpm=156.0, seed=74),
     lambda: dnb_halftime(bpm=158.0, seed=75),
     lambda: kick13_snare3(bpm=157.0, seed=76),
+    lambda: boom_bap_noisy_snare(),
+    lambda: boom_bap_noisy_snare(bpm=84.0, seed=82),
+    lambda: boom_bap_noisy_snare(bpm=90.0, seed=83),
+    lambda: boom_bap_noisy_snare(bpm=86.0, seed=84, bass=True),
 ]
