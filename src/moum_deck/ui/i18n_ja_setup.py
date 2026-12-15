@@ -111,7 +111,7 @@ JA_SETTINGS = {
         "トラックは、初めてデッキにロードしたときにバックグラウンドで解析され、結果はライブラリに保存されます - 同じトラックを2度解析することはありません。ビートグリッドは、デッキのグリッドでトラックごとに微調整できます。",
     "Light for daytime, dark for the club": "昼はライト、クラブではダーク",
     "Dark mode uses a warm charcoal ground and soft cream text so the screen does not glare in a dim room. It switches immediately and is remembered. Also available from Workspace > Dark mode (Ctrl+Shift+D).":
-        "ダークモードは、暖かみのあるチャコールの地と柔らかいクリーム色の文字で、暗い場所でも画面がまぶしくなりません。すぐに切り替わり、設定は保存されます。Workspace > Dark mode (Ctrl+Shift+D) からも切り替えられます。",
+        "ダークモードは、暖かみのあるチャコールの地と柔らかいクリーム色の文字で、暗い場所でも画面がまぶしくなりません。すぐに切り替わり、設定は保存されます。ワークスペース > ダークモード (Ctrl+Shift+D) からも切り替えられます。",
     # ---- pad colours ----
     "Pad colours": "パッドの色",
     "One colour per pad mode": "パッドモードごとに1色",
@@ -276,7 +276,7 @@ JA_ONBOARDING = {
     "moum deck is a DJ app for your own music library, played with a MIDI or HID DJ controller - or just the keyboard and mouse. This short guide sets up the essentials: which controller to use, where the sound comes out (speakers and headphones), how to map a controller that is not supported out of the box, and where your music lives.":
         "moum deck は、手持ちの音楽ライブラリをMIDI / HID DJコントローラー (またはキーボードとマウスだけ) で再生するDJアプリです。この短いガイドでは、使うコントローラー、音の出力先 (スピーカーとヘッドホン)、標準対応でないコントローラーの割り当て方、音楽の置き場所といった基本を設定します。",
     "Every step is optional. You can skip now and come back any time from Help > Setup guide…":
-        "どのステップも任意です。今はスキップして、あとから Help > Setup guide… でいつでも戻れます。",
+        "どのステップも任意です。今はスキップして、あとから ヘルプ > セットアップガイド… でいつでも戻れます。",
     "Connect your controller": "コントローラーを接続",
     "Plug it in - it shows up here": "接続するとここに表示されます",
     "The Traktor Kontrol S2 MK3, the Pioneer DDJ-400 and the Pioneer DDJ-FLX4 work out of the box. Any other controller needs to be mapped once (step 4). Audio interfaces often expose a MIDI port too: it is ignored unless you switch it to Use.":
@@ -337,7 +337,7 @@ JA_ONBOARDING = {
     "{n} sources added": "{n}件のソースを追加済み",
     "Not added yet": "まだ追加されていません",
     "Find this guide again any time under Help > Setup guide… Everything here can also be changed in Edit > Settings… and Edit > Controller Setup…":
-        "このガイドは、Help > Setup guide… から、いつでも開き直せます。ここでの設定は、Edit > Settings… と Edit > Controller Setup… でも変更できます。",
+        "このガイドは、ヘルプ > セットアップガイド… から、いつでも開き直せます。ここでの設定は、編集 > 設定… と 編集 > Controller Setup… でも変更できます。",
 }
 
 
@@ -361,7 +361,7 @@ JA_UPDATE = {
         "moum deck は起動時に GitHub で新しいリリースがあるかを確認し、あればお知らせします。ほかの情報は送信しません。インストールするかどうかはご自身で選べます。",
     "Updated to moum deck {version}.": "moum deck {version} にアップデートしました。",
     "The update to moum deck {new} did not finish - this is still {old}. You can try again from Help > Check for updates...":
-        "moum deck {new} へのアップデートが完了しませんでした（現在も {old} です）。ヘルプ › Check for updates... からもう一度お試しください。",
+        "moum deck {new} へのアップデートが完了しませんでした（現在も {old} です）。ヘルプ > アップデートを確認... からもう一度お試しください。",
     "Update": "アップデート",
     "moum deck {version} is available": "moum deck {version} が公開されています",
     "What's new": "新機能",

@@ -309,6 +309,7 @@ JA_HEADER_DECK_MIXER = {
     "(unbound)": "(未割り当て)",
     "Deck {deck}: {action}": "デッキ{deck}: {action}",
     "Play / Pause": "再生 / 一時停止",
+    "Play / pause": "再生 / 一時停止",
     "Cue": "キュー",
     "Sync": "シンク",
     "Key Lock": "キーロック",
@@ -393,7 +394,7 @@ JA_LIBRARY = {
     "Recording": "録音",
     "Recording to {path}": "{path} に録音しています",
     "Could not record to {folder}:\n{exc}\n\nChoose where to save this recording; the folder can be changed in Settings > Recording.":
-        "{folder} に録音できませんでした:\n{exc}\n\nこの録音の保存先を選んでください。保存先フォルダーは Settings > Recording で変更できます。",
+        "{folder} に録音できませんでした:\n{exc}\n\nこの録音の保存先を選んでください。保存先フォルダーは 設定 > 録音 で変更できます。",
     "Where ● Rec saves the master mix": "● Rec でマスター音を保存する場所",
     "Choose folder…": "フォルダーを選択…",
     "Open folder": "フォルダーを開く",

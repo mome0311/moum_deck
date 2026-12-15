@@ -86,7 +86,7 @@ KEEP_ENGLISH = frozenset({
     "Echo", "Reverb", "Flanger", "Crush",
     "TITLE", "ARTIST", "ALBUM", "RATING", "TIME", "SOURCE", "ADDED", "GENRE", "#",
     "PC", "CD", "USB · {name}", "iTunes / Music", "{ms} ms", "{frames} · {ms} ms",
-    "SETLIST", "PARTNER", "REMOTE",
+    "SETLIST", "PARTNER", "REMOTE", "WIDE",     # WIDE: the CDJ's name for the 100 % pitch range
     "Controller Setup", "Controller Setup...", "Controller Setup…", "Partner PC", "Partner PC...", "Partner PC: {msg}",
 })
 _WORDS = re.compile(r"[A-Za-z]{2}")
@@ -239,9 +239,7 @@ def apply_qt_translator() -> bool:
         if _qt_translator is not None:
             app.removeTranslator(_qt_translator)
             _qt_translator = None
-        if True:
-            # standard dialog buttons (OK / Cancel / Yes / No) are buttons: they stay English
-            # (the loading code below is kept for when that changes)
+        if language() != "ja":
             return False
         translator = QTranslator(app)
         folder = Path(PySide6.__file__).parent / "translations"

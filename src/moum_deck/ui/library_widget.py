@@ -809,12 +809,25 @@ class LibraryWidget(QWidget):
         layout.addWidget(self.detail_tile)
 
     # ---- geometry -----------------------------------------------------
+    SIDEBAR_NARROW = 190
+
+    def _sidebar_width(self, full: bool) -> int:
+        """190 px (240 when full), or what the widest row of text needs so a long Japanese label
+        is not cut off, up to 290."""
+        need = 0
+        for i in range(self._sidebar_layout.count()):
+            row = self._sidebar_layout.itemAt(i).widget()
+            lab = getattr(row, "text_label", None)
+            if lab is not None:
+                need = max(need, lab.fontMetrics().horizontalAdvance(lab.text()) + 20 + 24 + 36)  # row + tile margins + meta
+        return min(290, max(240 if full else self.SIDEBAR_NARROW, need))
+
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         # design widths (240 | 1fr | 400) at full size, narrower on smaller screens
         w = self.width()
         full = w >= 1700
-        self.sidebar_tile.setFixedWidth(240 if full else 190)
+        self.sidebar_tile.setFixedWidth(self._sidebar_width(full))
         self.detail_tile.setFixedWidth(400 if full else max(300, int(w * 0.24)))
         # short library: the detail panel sheds rows instead of piling them on top of each
         # other - first the 96px artwork and the note, then the tag chips and a smaller
