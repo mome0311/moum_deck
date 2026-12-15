@@ -657,6 +657,17 @@ def compute_waveform(samples: np.ndarray, samplerate: int, bucket_size: int = WA
     return WaveformData(bucket_size=bucket_size, samplerate=samplerate, peaks=out)
 
 
+# --- display waveform (v7): what the deck lanes and the overview draw ----------------------
+# compute_waveform / compute_waveform_detail scale each band against its own loudest part, so
+# a quiet pad or hi-hat line fills as much height as the kick and the lane turns into an even
+# band with the hits buried in it ("coarse"). The display waveform scales all three bands
+# against one shared reference (the loudness of the track as a whole), so a band is drawn as
+# loud as it really is next to the others, and a kick or snare stands out of the bed again.
+# It also holds each band's peak over about half a cycle of its lowest frequency, so a bass
+# note reads as one envelope instead of a saw-tooth of single waves at close zoom.
+DISPLAY_HOLD_SEC = (0.010, 0.002, 0.0)     # low / mid / high peak hold (trailing window)
+
+
 DETAIL_BUCKET = 32       # ~0.7 ms at 44.1 kHz -> ~1380 columns per second
 DETAIL_RMS_WINDOW = 256  # RMS window (samples) behind each detail bucket
 
@@ -714,3 +725,70 @@ def compute_waveform_detail(samples: np.ndarray, samplerate: int, bucket_size: i
         out[:, i] = np.round(np.clip(pk / ref, 0, 1) ** 0.8 * 255).astype(np.uint8)
         out[:, i + 3] = np.round(np.clip(rms * 1.6 / ref, 0, 1) ** 0.8 * 255).astype(np.uint8)
     return out
+
+
+def compute_display_waveform(samples: np.ndarray, samplerate: int, bucket_size: int = DETAIL_BUCKET,
+                             overview_bucket: int = WAVEFORM_BUCKET, rms_window: int = DETAIL_RMS_WINDOW):
+    """Display-only waveforms for a loaded track, computed on load from the decoded samples
+    (nothing is stored, so the library's analysis data is untouched). Returns
+    (overview, detail):
+    - overview: (m, 4) uint8 [peak, low, mid, high] per `overview_bucket` samples (the same
+      layout as WaveformData.peaks, so the overview and the fallback path draw it as before);
+    - detail: (n, 6) uint8 [peak low/mid/high, rms low/mid/high] per `bucket_size` samples
+      (the layout compute_waveform_detail returns).
+    Unlike those two, all bands share one scale (the loudest band of the track) and each band's
+    peak is held over DISPLAY_HOLD_SEC, so hits stand out and bass notes read as envelopes."""
+    from scipy.ndimage import maximum_filter1d
+    from scipy.signal import butter, sosfilt
+
+    n = max(1, max(len(samples), bucket_size, rms_window) // bucket_size)
+    total = n * bucket_size
+    nyq = samplerate / 2
+    sos = (butter(4, 200 / nyq, btype="low", output="sos"),
+           butter(4, [200 / nyq, 2500 / nyq], btype="band", output="sos"),
+           butter(4, 2500 / nyq, btype="high", output="sos"))
+    zi = [np.zeros((s_.shape[0], 2)) for s_ in sos]
+    pks = [np.empty(n, np.float32) for _ in sos]
+    mss = [np.empty(n, np.float32) for _ in sos]
+    step = _block_len(bucket_size)
+    for a in range(0, total, step):
+        b = min(total, a + step)
+        blk = _finite_block(samples, a, b, total)
+        lo, hi = a // bucket_size, b // bucket_size
+        for i, s_ in enumerate(sos):
+            y, zi[i] = sosfilt(s_, blk, zi=zi[i])
+            x = y.astype(np.float32)
+            pks[i][lo:hi] = np.abs(x).reshape(hi - lo, bucket_size).max(axis=1)
+            mss[i][lo:hi] = (x * x).reshape(hi - lo, bucket_size).mean(axis=1)
+        del blk, y, x
+    win = max(1, rms_window // bucket_size)
+    kernel_pad = np.zeros(win - 1, dtype=np.float32)
+    rmss = []
+    for i in range(3):
+        cs = np.concatenate([[0.0], np.cumsum(np.concatenate([kernel_pad, mss[i]]), dtype=np.float64)])
+        mss[i] = None
+        rms = np.sqrt(np.maximum((cs[win:] - cs[:-win]) / win, 0.0)).astype(np.float32)
+        del cs
+        shift = win // 2
+        if shift:
+            rms = np.concatenate([rms[shift:], np.zeros(shift, dtype=np.float32)])
+        hold = int(round(DISPLAY_HOLD_SEC[i] * samplerate / bucket_size))
+        if hold > 1:
+            # trailing window: a hit starts where it starts (no early attack), its tail is held
+            pks[i] = maximum_filter1d(pks[i], size=hold, mode="nearest", origin=(hold - 1) // 2)
+        rmss.append(rms)
+    loudest = np.maximum(np.maximum(pks[0], pks[1]), pks[2])
+    ref = float(np.percentile(loudest[::4], 99.7)) if loudest.size else 0.0
+    detail = np.zeros((n, 6), dtype=np.uint8)
+    if ref > 0:
+        for i in range(3):
+            detail[:, i] = np.round(np.clip(pks[i] / ref, 0, 1) ** 0.8 * 255).astype(np.uint8)
+            detail[:, i + 3] = np.round(np.clip(rmss[i] * 1.6 / ref, 0, 1) ** 0.8 * 255).astype(np.uint8)
+    del pks, rmss
+    factor = max(1, overview_bucket // bucket_size)
+    m = max(1, n // factor)
+    grouped = detail[:m * factor, :3].reshape(m, factor, 3).max(axis=1)
+    overview = np.empty((m, 4), dtype=np.uint8)
+    overview[:, 1:] = grouped
+    overview[:, 0] = grouped.max(axis=1)
+    return overview, detail

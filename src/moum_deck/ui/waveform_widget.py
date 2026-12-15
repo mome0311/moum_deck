@@ -18,6 +18,10 @@ computed on load from the decoded samples (analysis.compute_waveform_detail; the
 128-sample peaks are the fallback), sub-pixel interpolated at close zoom, with
 anti-aliased edges, and chunks are rendered at *physical* pixels (devicePixelRatio) so
 HiDPI screens are not upscaled from half resolution.
+v7 (display data): on load the deck draws analysis.compute_display_waveform instead of the
+stored peaks - the three bands on one shared scale (a quiet pad no longer fills the lane
+like the kick does), each band's peak held over about half a cycle of its lowest frequency
+(bass notes are envelopes, not single waves), and only a 3 px smoothing (hits keep their edge).
 The "played" dimming is an overlay of the tile colour at 70% (identical to alpha 0.3
 over the tile), so no second image is needed.
 
@@ -142,18 +146,18 @@ def _zoom_bands(peaks: np.ndarray, bucket_seconds: float, detail, detail_seconds
 # sheen - the colour lightens from the centre line towards the edge. Back to front:
 # low (widest), mid, high (thin core).
 _OUTLINE_ALPHA = 0.35
-_GAMMA = 0.8
+_GAMMA = 1.0      # the display data already carries the lift (x ** 0.8); a second one flattened the hits
 _LAYERS = ((0, 1.0, 1.0), (1, 0.78, 1.0), (2, 0.42, 0.9))   # (band, extent scale, opacity)
-_SMOOTH = np.array([1, 2, 3, 2, 1], dtype=np.float32) / 9.0
+_SMOOTH = np.array([1, 2, 1], dtype=np.float32) / 4.0   # 3 px: anti-aliasing only, hits keep their edge
 
 
 def _smooth(x: np.ndarray) -> np.ndarray:
     """Light horizontal smoothing of (k, w) envelopes (edge-padded, so chunk seams match)."""
-    if x.shape[1] < 5:
+    if x.shape[1] < 3:
         return x
-    p = np.pad(x, ((0, 0), (2, 2)), mode="edge")
+    p = np.pad(x, ((0, 0), (1, 1)), mode="edge")
     k = _SMOOTH
-    return p[:, :-4] * k[0] + p[:, 1:-3] * k[1] + p[:, 2:-2] * k[2] + p[:, 3:-1] * k[3] + p[:, 4:] * k[4]
+    return p[:, :-2] * k[0] + p[:, 1:-1] * k[1] + p[:, 2:] * k[2]
 
 
 def _render_body(peak: np.ndarray, body: np.ndarray, height: int, three_band: bool = True) -> QImage:
@@ -168,8 +172,11 @@ def _render_body(peak: np.ndarray, body: np.ndarray, height: int, three_band: bo
     sheen = np.clip(dist / max(reach, 1.0), 0.0, 1.0)                          # 0 centre .. 1 edge
     rgb = np.zeros((hh, w, 3), dtype=np.float32)       # premultiplied, 0..255 (B, G, R)
     alpha = np.zeros((hh, w), dtype=np.float32)        # 0..1
-    pk = _smooth(peak) ** _GAMMA
-    bd = _smooth(np.minimum(body, peak)) ** _GAMMA
+    pk = _smooth(peak)
+    bd = _smooth(np.minimum(body, peak))
+    if _GAMMA != 1.0:
+        pk **= _GAMMA
+        bd **= _GAMMA
     if three_band:
         layers = [(pk[b], bd[b], scale, _BGRA_BANDS[b], opacity) for b, scale, opacity in _LAYERS]
     else:

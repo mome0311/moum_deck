@@ -2920,11 +2920,13 @@ class MainWindow(QMainWindow):
             loop = LoopRegion(start_sec=loop_records[0].start_sec, end_sec=loop_records[0].end_sec) if loop_records else None
 
             waveform = store.get_waveform(track.id)
-            try:   # fine peak+RMS data for the zoom lanes: display-only, rebuilt per load (~0.3 s here)
-                from ..audio.analysis import DETAIL_BUCKET, compute_waveform_detail
-                detail = (compute_waveform_detail(loaded.samples, loaded.samplerate),
-                          DETAIL_BUCKET / loaded.samplerate)
-            except Exception:  # noqa: BLE001 - the zoom lanes fall back to the stored peaks
+            try:   # display waveforms (overview + fine zoom data, one shared scale): rebuilt per load
+                from ..audio.analysis import DETAIL_BUCKET, WAVEFORM_BUCKET, compute_display_waveform
+                overview, fine = compute_display_waveform(loaded.samples, loaded.samplerate)
+                detail = (fine, DETAIL_BUCKET / loaded.samplerate)
+                waveform = (WAVEFORM_BUCKET, loaded.samplerate, overview.tobytes())
+            except Exception:  # noqa: BLE001 - the lanes fall back to the stored peaks
+                logger.exception("display waveform failed for %s", resolved.abs_path)
                 detail = None
 
         except (AnalysisError, DecodeError, UnsupportedFormatError, FileNotFoundError) as exc:
