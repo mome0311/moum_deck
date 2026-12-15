@@ -384,7 +384,7 @@ SUB_GRID_HALF_PX = 18
 
 
 class _GridStrip:
-    __slots__ = ("src", "pps", "dpr", "h", "x0", "x1", "pm")
+    __slots__ = ("src", "pps", "dpr", "h", "x0", "x1", "pm", "bar")
 
 
 class WaveformWidget(QWidget):
@@ -410,6 +410,7 @@ class WaveformWidget(QWidget):
         self.duration_sec: float = 0.0
         self.position_sec: float = 0.0
         self.beat_times: list[float] = []
+        self.bar_offset = 0                    # index in beat_times of a bar line (beat 1)
         self.cue_markers: list[tuple[float, str]] = []
         self.loop_region: tuple[float, float] | None = None
         self._accent_color = theme.S2
@@ -495,11 +496,12 @@ class WaveformWidget(QWidget):
         self.update()
 
     def set_playback_state(self, position_sec: float, beat_times: list[float], cue_markers: list[tuple[float, str]],
-                            loop_region: tuple[float, float] | None = None):
+                            loop_region: tuple[float, float] | None = None, bar_offset: int = 0):
         """Called ~60x a second. Repaints only when something drawn would differ: the
-        playhead moved a whole physical pixel, or markers / loop / grid changed."""
+        playhead moved a whole physical pixel, or markers / loop / grid changed.
+        `bar_offset` is the index in beat_times of a bar line (beat 1)."""
         same_state = (beat_times is self.beat_times and loop_region == self.loop_region
-                      and cue_markers == self.cue_markers)
+                      and cue_markers == self.cue_markers and bar_offset == self.bar_offset)
         if same_state and position_sec == self.position_sec:
             return
         pos_px = self._playhead_px(position_sec)
@@ -507,6 +509,7 @@ class WaveformWidget(QWidget):
         if same_state and pos_px is not None and pos_px == self._paint_pos:
             return   # moved less than a physical pixel: the picture would be identical
         self.beat_times = beat_times
+        self.bar_offset = bar_offset % 4
         self.cue_markers = cue_markers
         self.loop_region = loop_region
         self.update()
@@ -957,17 +960,17 @@ class WaveformWidget(QWidget):
         numbers = beat_px >= 16
         q.setFont(theme.font(10, 800))
         for i, x in zip(range(i0, i0 + len(xs)), xs):
-            if i % 4 == 0:
+            if (i - self.bar_offset) % 4 == 0:
                 q.fillRect(QRectF(x - 3, 0, 6, h), halo)
                 q.fillRect(QRectF(x - 1.5, 0, 3, h), bar)
             else:
                 q.fillRect(QRectF(x - 2, 0, 4, h), halo)
                 q.fillRect(QRectF(x - 1, 0, 2, h), beat)
             if numbers:
-                text = str(i % 4 + 1)
+                text = str((i - self.bar_offset) % 4 + 1)
                 tag = QRectF(x + 3, 1, 12, 13)
-                q.fillRect(tag, QColor(theme.PAPER) if i % 4 else bar)
-                q.setPen(QColor(theme.INK) if i % 4 else QColor("#ffffff"))
+                q.fillRect(tag, QColor(theme.PAPER) if (i - self.bar_offset) % 4 else bar)
+                q.setPen(QColor(theme.INK) if (i - self.bar_offset) % 4 else QColor("#ffffff"))
                 q.drawText(tag, Qt.AlignCenter, text)
 
     def _build_grid(self, bt: np.ndarray, x_lo: float, x_hi: float, pps_p: float, dpr: float, h: int) -> _GridStrip:
@@ -1002,7 +1005,7 @@ class WaveformWidget(QWidget):
                 for x in (np.round(pos * pps_p / dpr).astype(np.int64) - x0).tolist():
                     q.drawPixmap(x - 1, 0, sub)
         for i, x in zip(range(i0, i1), xs.tolist()):
-            if i % 4 == 0:
+            if (i - self.bar_offset) % 4 == 0:
                 q.fillRect(QRectF(x - 2, 0, 4, h), _C_BAR_HALO)
                 q.fillRect(QRectF(x - 1, 0, 2, h), _C_BAR)
                 q.fillRect(QRectF(x - 3, 0, 6, 2), _C_BAR)
@@ -1012,6 +1015,7 @@ class WaveformWidget(QWidget):
         q.end()
         g = _GridStrip()
         g.src, g.pps, g.dpr, g.h, g.x0, g.x1, g.pm = self.beat_times, round(pps_p, 3), dpr, h, x0, x0 + wl, strip
+        g.bar = self.bar_offset
         return g
 
     def _paint_beat_grid(self, painter: QPainter, X, w: int, h: int, start_p: int, pps_p: float, dpr: float):
@@ -1022,7 +1026,7 @@ class WaveformWidget(QWidget):
             return
         v0, v1 = start_p / dpr, (start_p + w * dpr) / dpr      # visible range, track space (logical px)
         g = self._grid
-        if (g is None or g.src is not self.beat_times or g.pps != round(pps_p, 3) or g.dpr != dpr
+        if (g is None or g.src is not self.beat_times or g.bar != self.bar_offset or g.pps != round(pps_p, 3) or g.dpr != dpr
                 or g.h != h or v0 - 4 < g.x0 or v1 + 4 > g.x1):
             g = self._grid = self._build_grid(self._beat_array(), v0 - w, v1 + w, pps_p, dpr, h)
         painter.drawPixmap(QPointF(g.x0 - v0, 0), g.pm)

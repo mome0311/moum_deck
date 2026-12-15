@@ -1,0 +1,84 @@
+"""Bar lines and tempo octave of the stored beat grid (analysis.analyse_beat_grid).
+
+detect_bpm_and_grid() alone put beat 1 on whichever beat came first, so bar lines were
+right about one time in four, and folded 82 BPM hip-hop to 164 and some 174 BPM drum &
+bass to 87. The tracks come from _grid_corpus: drums, bass and chords with known beat and
+bar times (chords change on bar lines, sections start on them), incl. pickups, a silent
+start, a beatless intro, half-time and live-played drums with human timing."""
+import numpy as np
+import pytest
+
+import _grid_corpus as gc
+from moum_deck.audio.analysis import BeatGrid, analyse_beat_grid
+
+
+def _bar_lines_ok(grid, truth) -> float:
+    """Share of the true bar starts that fall on one of the grid's bar lines."""
+    p = grid.beat_period_sec
+    n = np.round((truth["downbeats"] - grid.first_beat_sec) / p).astype(int)
+    return float(np.mean(n % 4 == 0))
+
+
+def _beat_err_ms(grid, truth) -> float:
+    p = grid.beat_period_sec
+    b = truth["beats"]
+    return float(np.median(np.abs(b - (grid.first_beat_sec + np.round((b - grid.first_beat_sec) / p) * p)))) * 1000
+
+
+@pytest.mark.parametrize("make, bpm", [
+    (lambda: gc.hiphop_slow(), 82.0),                      # old: 164
+    (lambda: gc.dnb(), 174.0),                             # old: 87
+    (lambda: gc.boom_bap(bpm=85.0, seed=34, jitter_ms=8.0, swing=0.58), 85.0),   # old: 170
+    (lambda: gc.dnb(bpm=176.0, seed=37), 176.0),           # old: 88
+    (lambda: gc.boom_bap(), 88.0),                         # must stay 88, not 176
+    (lambda: gc.dnb(bpm=172.0, seed=14), 172.0),           # must stay 172, not 86
+    (lambda: gc.dubstep(), 140.0),                         # half-time stays 140
+])
+def test_tempo_octave(make, bpm):
+    x, sr, truth = make()
+    grid = analyse_beat_grid(x, sr)
+    assert abs(grid.bpm - bpm) / bpm < 0.005
+    assert _beat_err_ms(grid, truth) < 8.0
+
+
+@pytest.mark.parametrize("make", [
+    lambda: gc.house_pickup(),                             # starts on beat 4
+    lambda: gc.house(bpm=122.0, seed=31, intro_bars=8, pickup=1, start=0.4),
+    lambda: gc.trance_silence(),                           # 3.2 s of silence, starts on beat 3
+    lambda: gc.techno_ambient_intro(),                     # 20 s without a beat
+    lambda: gc.boom_bap(),
+    lambda: gc.dubstep(),
+    lambda: gc.live_steady(bpm=126.0, seed=41, jitter_ms=8.0, pickup=2),
+    lambda: gc.live_steady(bpm=88.0, seed=42, jitter_ms=10.0, pickup=3),
+])
+def test_bar_lines_land_on_beat_one(make):
+    x, sr, truth = make()
+    grid = analyse_beat_grid(x, sr)
+    assert abs(grid.bpm - truth["bpm"]) / truth["bpm"] < 0.005
+    assert _bar_lines_ok(grid, truth) >= 0.9
+    assert 0.0 <= grid.first_beat_sec < 4 * grid.beat_period_sec     # beat 1, folded into one bar
+
+
+def test_beat_precision_is_kept():
+    x, sr, truth = gc.house(bpm=124.0, seed=1)
+    grid = analyse_beat_grid(x, sr)
+    assert grid.bpm == 124.0
+    assert _beat_err_ms(grid, truth) < 2.0
+
+
+def test_silence_noise_and_short_input_do_not_crash():
+    sr = 44100
+    rng = np.random.default_rng(0)
+    for x in (np.zeros((sr * 10, 2), np.float32), (rng.standard_normal((sr * 10, 2)) * 0.1).astype(np.float32),
+              np.zeros((sr * 2, 2), np.float32), (rng.standard_normal(sr * 6) * 0.1).astype(np.float32)):
+        g = analyse_beat_grid(x, sr)
+        assert g.beat_period_sec > 0 and 0.0 <= g.first_beat_sec < 4 * g.beat_period_sec + 1e-9
+
+
+def test_display_beats_start_at_the_track_start_and_know_the_bar():
+    g = BeatGrid(bpm=120.0, first_beat_sec=1.4, beat_period_sec=0.5)   # beat 1 is the 3rd beat
+    times, bar = g.display_beats(4.0)
+    assert np.allclose(times[:4], [0.4, 0.9, 1.4, 1.9])
+    assert bar == 2 and times[bar] == pytest.approx(1.4)
+    times, bar = BeatGrid(bpm=120.0, first_beat_sec=0.2, beat_period_sec=0.5).display_beats(2.0)
+    assert bar == 0 and times[0] == pytest.approx(0.2)
