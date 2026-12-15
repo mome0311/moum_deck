@@ -261,7 +261,7 @@ class DeckWidget(QWidget):
 
         # ---- header -----------------------------------------------------
         self.badge = Badge(deck_letter, accent_color, 44)
-        self.heading = TwoLineHeading(tr("No track loaded"), tr("Drop a track here"), 22)
+        self.heading = TwoLineHeading(tr("No track loaded"), tr("Drop a track here"), 22, wrap_first=True)
         self.ctrl_line_label = label("", 11, 700, theme.MUTE, upper=True, spacing_em=0.04)
         self.key_tag = Pill("--", height=20, px=11, variant="secondary", pad=8)
         self.key_tag.setCursor(Qt.ArrowCursor)
@@ -506,6 +506,9 @@ class DeckWidget(QWidget):
             for pad in self.pad_buttons:
                 pad.setFixedHeight(32 if tiny else 40)
             self._column_tp.setSpacing(6 if tiny else 12)
+            # narrow cards (1366 px screens): the big BPM / time give the title some room
+            self.bpm_label.setFont(theme.font(24 if narrow else 28, 800))
+            self.remain_label.setFont(theme.font(20 if narrow else 24, 800))
             self.heading.set_px(18 if tiny else 22)
             self.badge.set_size(36 if tiny else 44)
 
@@ -845,7 +848,8 @@ class DeckWidget(QWidget):
         self._title, self._artist, self._key = title, artist, musical_key
         for w in (self.badge, self.heading):
             w.setCursor(Qt.OpenHandCursor if title else Qt.ArrowCursor)
-            w.setToolTip(tr("Drag onto a playlist to add this track.") if title else "")
+        self.badge.setToolTip(tr("Drag onto a playlist to add this track.") if title else "")
+        self.heading.set_hint(tr("Drag onto a playlist to add this track.") if title else "")
         if art_color:
             self.jog_wheel.art_color = art_color
         self.jog_wheel.set_art_path(art_path)
@@ -911,8 +915,8 @@ class DeckWidget(QWidget):
         self._refresh_texts()
         self.set_loop_info(None, self._loop_active)
         self.beatjump_label.setText(tr("{n} beats", n=4))
-        for w in (self.badge, self.heading):
-            w.setToolTip(tr("Drag onto a playlist to add this track.") if self._title else "")
+        self.badge.setToolTip(tr("Drag onto a playlist to add this track.") if self._title else "")
+        self.heading.set_hint(tr("Drag onto a playlist to add this track.") if self._title else "")
 
     def deck_drag_info(self):
         """(deck id, letter, title, accent) for a drag of the loaded track, or None."""

@@ -87,10 +87,16 @@ class ChannelStripWidget(QWidget):
             lay.setSpacing(6)
             self.gain_readout.setFont(theme.font(9, 600))
             self.gain_readout.setAlignment(Qt.AlignHCenter)
-            lay.addWidget(self.badge, 0, Qt.AlignHCenter)
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            top.addStretch(1)
+            top.addWidget(self.badge)
+            top.addStretch(1)
+            lay.addLayout(top)
             lay.addWidget(self.gain_readout)
             knobs_col = QVBoxLayout()
             knobs_col.setSpacing(4)
+            self._cells = []
             for lbl, knob in zip(self.knob_labels, self.knobs):
                 lbl.setFont(theme.font(9, 700))
                 cell = QVBoxLayout()
@@ -99,6 +105,8 @@ class ChannelStripWidget(QWidget):
                 cell.addWidget(lbl, 0, Qt.AlignHCenter)
                 knobs_col.addLayout(cell)
                 knobs_col.addStretch(1)
+                self._cells.append(cell)
+            self._knobs_col, self._badge_top, self._stack_lay = knobs_col, top, lay
             middle = QHBoxLayout()
             middle.setSpacing(8)
             middle.addStretch(1)
@@ -107,7 +115,12 @@ class ChannelStripWidget(QWidget):
             middle.addWidget(self.volume)
             middle.addStretch(1)
             lay.addLayout(middle, 1)
-            lay.addWidget(self.pfl_button)
+            bottom = QHBoxLayout()
+            bottom.setContentsMargins(0, 0, 0, 0)
+            bottom.setSpacing(4)
+            bottom.addWidget(self.pfl_button, 1)
+            self._badge_bottom = bottom
+            lay.addLayout(bottom)
             if self._body is not None:
                 self.layout().removeWidget(self._body)
                 dispose(self._body)
@@ -115,6 +128,8 @@ class ChannelStripWidget(QWidget):
             self.layout().addWidget(body)
             body.show()
             self._body = body
+            self._stack_level = None
+            self._apply_stack_level()
             return
         else:
             lay.setSpacing(8)
@@ -139,14 +154,45 @@ class ChannelStripWidget(QWidget):
         body.show()
         self._body = body
 
+    # 2 decks (knob names under the knobs): at or above ROOMY the strip has its full-size look;
+    # down to SHORT the names stay (smaller knobs and type, the deck letter moves beside CUE,
+    # the AUTO gain read-out gives way); only below SHORT do the names drop out.
+    STACK_ROOMY = 300
+    STACK_SHORT = 196
+
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         if self._stacked:
-            # short screens: drop the under-knob captions rather than overlap them
-            roomy = self.height() >= 300   # this strip's own height (not the mixer's)
-            for lbl in self.knob_labels:
-                lbl.setVisible(roomy)
-            self.gain_readout.setVisible(roomy)
+            self._apply_stack_level()
+
+    def _apply_stack_level(self):
+        h = self.height()   # this strip's own height (not the mixer's)
+        level = "roomy" if h >= self.STACK_ROOMY else ("short" if h >= self.STACK_SHORT else "tiny")
+        if level == self._stack_level:
+            return
+        self._stack_level = level
+        roomy = level == "roomy"
+        if roomy:
+            if self._badge_bottom.indexOf(self.badge) >= 0:
+                self._badge_bottom.removeWidget(self.badge)
+                self._badge_top.insertWidget(1, self.badge)
+        elif self._badge_top.indexOf(self.badge) >= 0:
+            self._badge_top.removeWidget(self.badge)
+            self._badge_bottom.insertWidget(0, self.badge)
+        self.gain_readout.setVisible(roomy)
+        self._stack_lay.setSpacing(6 if roomy else 4)
+        self._knobs_col.setSpacing(4 if roomy else 0)
+        size = 26 if roomy else 24
+        for k in self.knobs:
+            k.setFixedSize(size, size)
+        for cell in self._cells:
+            cell.setSpacing(1 if roomy else 0)
+        for lbl in self.knob_labels:
+            lbl.setFont(theme.font(9 if roomy else 8, 700))
+            lbl.setVisible(level != "tiny")
+
+    def knob_names_shown(self) -> bool:
+        return all(not lbl.isHidden() for lbl in self.knob_labels)
 
     def set_meter_db(self, db: float):
         self.meter.set_db(db)
