@@ -172,7 +172,7 @@ def test_a_row_that_raises_is_rolled_back_alone(lib, monkeypatch):
     store, db, music = lib
     _add(db, "playlist", None, json.dumps({"key": "k", "name": "x", "tracks": [str(music / "a.flac")]}))
     _add(db, "rating", str(music / "b.flac"), "2")
-    real = pc.track_id_for_rel_path
+    real = pc.exact_track_id
     calls = []
 
     def flaky(conn, rel):
@@ -180,7 +180,7 @@ def test_a_row_that_raises_is_rolled_back_alone(lib, monkeypatch):
         if rel.endswith("a.flac"):
             raise sqlite3.OperationalError("disk I/O error")
         return real(conn, rel)
-    monkeypatch.setattr(pc, "track_id_for_rel_path", flaky)
+    monkeypatch.setattr(pc, "exact_track_id", flaky)
     r = pc.apply_all(store, now=NOW)
     assert (r.invalid, r.applied) == (1, 1)
     assert store.list_playlists() == []           # nothing of the failed row stays
@@ -352,4 +352,155 @@ def test_main_window_applies_changes_and_guards_player_playlists(qapp, tmp_path)
         dup = store.get_playlist(copy)
         assert dup.origin == "deck" and dup.track_ids == [track.id]
     finally:
+        _close(w)
+
+
+# ---- review 9c3ad80: no stall of the window or the store, one path table per pass ----------------
+def test_a_pass_does_not_use_the_store_lock_while_moum_player_writes(lib):
+    """moum player holds the write lock: the pass waits on its own connection, and the store
+    (its lock, its connection) stays free for everyone else the whole time."""
+    import threading
+    store, db, music = lib
+    _add(db, "rating", str(music / "a.flac"), "5")
+    player = sqlite3.connect(db, timeout=5.0, isolation_level=None)
+    player.execute("BEGIN IMMEDIATE")                       # moum player writing
+    done = threading.Event()
+    out = {}
+    t = threading.Thread(target=lambda: (out.setdefault("r", pc.apply_all(store, now=NOW)), done.set()))
+    t.start()
+    time.sleep(0.3)
+    started = time.monotonic()
+    store.list_playlists()                                  # the store's lock is free
+    store.get_track_by_path(str(music / "b.flac"))
+    assert time.monotonic() - started < 0.2
+    assert not done.is_set()                                # the pass is still waiting
+    player.execute("COMMIT")
+    player.close()
+    assert done.wait(10)
+    t.join()
+    assert out["r"].applied == 1 and store.get_track_by_path(str(music / "a.flac")).rating == 5
+
+
+def test_the_windows_fold_of_the_track_paths_is_built_once_per_pass(lib, monkeypatch):
+    store, db, music = lib
+    monkeypatch.setattr(db_mod, "FOLD_PATHS", True)
+    for i in range(200):
+        store.upsert_track(Track(id=None, rel_path=f"C:\\Music\\T{i}.flac", title=str(i)))
+    calls = []
+    real = pc.fold_path
+    monkeypatch.setattr(pc, "fold_path", lambda p: (calls.append(p), real(p))[1])
+    missing = [f"D:/nowhere/{i}.flac" for i in range(300)]
+    _add(db, "playlist", None, json.dumps({"key": "k", "name": "x", "tracks": missing + ["c:/music/t5.FLAC"]}))
+    for i in range(50):
+        _add(db, "rating", f"c:/music/t{i}.flac", "3")         # the other spelling: every row folds
+    r = pc.apply_all(store, now=NOW)
+    assert r.applied == 51
+    tracks = 203
+    assert len(calls) <= tracks + 301 + 50                  # one table, then one fold per path
+    [p] = [p for p in store.list_playlists() if p.origin == "player"]
+    assert p.track_ids == [store.get_track_by_path("C:\\Music\\T5.flac").id]
+    assert store.get_track_by_path("C:\\Music\\T7.flac").rating == 3
+
+
+def test_our_own_commit_is_not_taken_for_an_outside_change(lib):
+    store, db, music = lib
+    assert not store.poll_external_change()
+    _add(db, "rating", str(music / "a.flac"), "4")
+    assert store.poll_external_change()                     # moum player's commit is seen
+    r = pc.apply_all(store, now=NOW)
+    assert r.applied == 1 and r.own_commit_absorbed
+    assert not store.poll_external_change()                 # ours is not (no full reload)
+    _add(db, "rating", str(music / "b.flac"), "1")
+    assert store.poll_external_change()
+
+
+def test_a_waiting_outside_change_is_still_reported_after_a_pass(lib):
+    store, db, music = lib
+    store.poll_external_change()
+    _add(db, "rating", str(music / "a.flac"), "4")          # not polled yet
+    r = pc.apply_all(store, now=NOW)
+    assert r.applied == 1 and not r.own_commit_absorbed
+    assert store.poll_external_change()                     # the earlier change is not lost
+
+
+def test_played_times_are_kept_in_one_spelling(lib):
+    store, db, music = lib
+    a = str(music / "a.flac")
+    _add(db, "played", a, "2026-12-15T02:30:00Z")
+    _add(db, "played", a, "2026-12-15T11:30:00+09:00")      # the same moment
+    _add(db, "played", a, "2026-12-15T02:40:00+00:00")
+    r = pc.apply_all(store, now=NOW)
+    assert r.applied == 3
+    c = sqlite3.connect(db)
+    try:
+        rows = [r[0] for r in c.execute("SELECT played_at FROM play_history ORDER BY played_at")]
+    finally:
+        c.close()
+    assert rows == ["2026-12-15T02:30:00+00:00", "2026-12-15T02:40:00+00:00"]
+
+
+def test_a_row_requested_far_in_the_future_is_dropped(lib):
+    store, db, music = lib
+    _add(db, "some_new_kind", None, "x", requested_at="2030-01-01T00:00:00+00:00")
+    r = pc.apply_all(store, now=NOW)
+    assert r.invalid == 1 and not _left(db)
+
+
+def test_a_batch_stops_after_its_time_and_the_next_one_goes_on(lib):
+    store, db, music = lib
+    for name in ("a", "b", "c"):
+        _add(db, "rating", str(music / f"{name}.flac"), "2")
+    first = pc.apply_batch(store, 0, now=NOW, seconds=0.0)
+    assert first.applied == 1 and first.full                # one row, then the time was up
+    assert len(_left(db)) == 2
+    rest = pc.apply_all(store, now=NOW)
+    assert rest.applied == 2 and not _left(db)
+
+
+def test_main_window_stays_responsive_while_moum_player_writes(qapp, tmp_path):
+    """The pass runs off the window's thread: while moum player holds the write lock for a
+    second and a half the event loop keeps turning, then the change shows."""
+    from PySide6.QtCore import QTimer
+
+    from moum_deck.ui.main_window import MainWindow
+
+    w = MainWindow()
+    player = None
+    try:
+        store = w.library.stores["local"][0]
+        a = str(tmp_path / "a.flac")
+        store.upsert_track(Track(id=None, rel_path=a, title="A"))
+        w.library.reload_local_after_external_change()
+        w._refresh_library_view()
+        db = paths.local_library_db_path()
+        _add(db, "rating", a, "3")
+        w._external_watch.tick()
+        _wait(qapp, lambda: not w._player_changes_running)
+        _add(db, "rating", a, "5")
+        player = sqlite3.connect(db, timeout=5.0, isolation_level=None)
+        player.execute("BEGIN IMMEDIATE")
+        ticks = []
+        timer = QTimer()
+        timer.timeout.connect(lambda: ticks.append(time.monotonic()))
+        timer.start(10)
+        w._player_changes_due = True
+        w._start_player_changes()
+        assert w._player_changes_running
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            qapp.processEvents()
+            time.sleep(0.005)
+        player.execute("COMMIT")
+        player.close()
+        player = None
+        assert _wait(qapp, lambda: not w._player_changes_running and not _left(db))
+        timer.stop()
+        gaps = [b - a_ for a_, b in zip(ticks, ticks[1:])]
+        assert len(ticks) > 50 and max(gaps) < 0.3
+        track = next(t for t in w.library_widget.model.tracks if t.rel_path == a)
+        assert track.rating == 5
+    finally:
+        if player is not None:
+            player.execute("ROLLBACK")
+            player.close()
         _close(w)

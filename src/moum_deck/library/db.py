@@ -774,6 +774,72 @@ class LibraryStore:
             finally:
                 cur.close()
 
+    def open_side_connection(self) -> sqlite3.Connection:
+        """A second connection to the same file for work done off the window's thread
+        (player_changes): set up like the shared one, used without the store's lock. Close it
+        when done. WAL lets the shared connection keep reading while it writes."""
+        if self.in_memory or self.closed:
+            raise sqlite3.OperationalError("no file to open a second connection to")
+        conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=BUSY_TIMEOUT_MS / 1000,
+                               isolation_level=None)
+        conn.create_function("moum_fold_path", 1, fold_path, deterministic=True)
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        return conn
+
+    def data_version_unchanged(self, wait: float = 0.05) -> bool:
+        """True when PRAGMA data_version on the shared connection still has the value the
+        change poll saw last (no outside commit is waiting to be noticed). False when that
+        cannot be told within `wait` seconds (the lock is busy)."""
+        if self.in_memory or self.closed or self._data_version is None:
+            return False
+        if not self._lock.acquire(timeout=wait):
+            return False
+        try:
+            if self.closed:
+                return False
+            return self._conn.execute("PRAGMA data_version").fetchone()[0] == self._data_version
+        except sqlite3.Error:
+            return False
+        finally:
+            self._lock.release()
+
+    def commit_side_write(self, side: sqlite3.Connection, absorb: bool, wait: float = 0.05) -> bool:
+        """Commit `side` (a connection from open_side_connection). With `absorb`, the change
+        poll is told about this commit so it does not reload everything for our own write: the
+        shared connection's data_version is read again right after the commit, under the store's
+        lock (taken before the commit, so no other commit of ours slips in). True when it was
+        absorbed; False means the next poll reloads as for an outside change (always safe)."""
+        if not absorb or self.closed or not self._lock.acquire(timeout=wait):
+            side.commit()
+            return False
+        try:
+            side.commit()
+            if self.closed:
+                return False
+            self._data_version = self._conn.execute("PRAGMA data_version").fetchone()[0]
+            return True
+        except sqlite3.Error:
+            return False
+        finally:
+            self._lock.release()
+
+    def refresh_cached_tracks(self, track_ids) -> None:
+        """Bring the shared in-memory Tracks for `track_ids` up to date with their rows after
+        another connection of ours changed them (player_changes). Call it on the thread that
+        owns the cached list (the window's)."""
+        if self._tracks_cache is None or self.closed:
+            return
+        ids = [i for i in track_ids if i in self._tracks_by_id]
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                rows = self._conn.execute(
+                    f"SELECT * FROM tracks WHERE id IN ({','.join('?' * len(part))})", part).fetchall()
+                for row in rows:
+                    cached = self._tracks_by_id.get(row["id"] if hasattr(row, "keys") else row[0])
+                    if cached is not None:
+                        self._patch_track(cached, row)
+
     def refresh_cached_track(self, cur, track_id: int):
         """Inside immediate_transaction: bring the shared in-memory Track up to date with its
         row after a direct UPDATE (as update_track_fields does)."""

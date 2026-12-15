@@ -119,6 +119,7 @@ class _BackgroundEventRelay(QObject):
     controller_status_changed = Signal(str, bool, str)
     usb_changed = Signal(list, list)
     track_loaded = Signal(str, object)
+    player_changes_done = Signal(object)            # (store, BatchResult | None, retry later)
     grid_reanalysed = Signal(str, object, object)   # grid editor RE-ANALYSE: deck_id, resolved track, BeatGrid (None = failed)
     track_load_error = Signal(str, str, int)   # deck_id, message, request number
     preview_finished = Signal()
@@ -191,6 +192,8 @@ class MainWindow(QMainWindow):
         self._player_changes_due = True
         self._player_changes_running = False
         self._player_changes_refresh_due = False
+        self._player_changes_stop = threading.Event()
+        self._player_changes_thread: threading.Thread | None = None
         self._init_local_library_sources()
         # the library file was locked at start-up (moum player writing): a stand-in is used, and
         # the real file is taken as soon as it is free
@@ -204,6 +207,7 @@ class MainWindow(QMainWindow):
         self._relay.controller_status_changed.connect(self._on_controller_status_change)
         self._relay.usb_changed.connect(self._on_usb_change)
         self._relay.track_loaded.connect(self._on_track_loaded)
+        self._relay.player_changes_done.connect(self._on_player_changes_done)
         self._relay.grid_reanalysed.connect(self._on_grid_reanalysed)
         self._reanalysing: set[str] = set()
         self._relay.track_load_error.connect(self._notify_load_error)
@@ -2319,9 +2323,11 @@ class MainWindow(QMainWindow):
             self._refresh_library_view_keep_scroll()
 
     def _start_player_changes(self):
-        """Apply what moum player handed over in player_changes (ratings, plays, its playlists):
-        one batch of rows per event-loop turn, on this thread (short transactions), then the
-        views are refreshed once. Not while a scan / import writes (tried again after it)."""
+        """Apply what moum player handed over in player_changes (ratings, plays, its playlists)
+        on a worker thread with its own sqlite connection: waiting for moum player's write never
+        stops this window or the store's other users. When the pass is over the cached tracks
+        and the views are refreshed here (_on_player_changes_done). Not while a scan / import
+        writes (tried again after it)."""
         from ..library import player_changes
 
         if not self._player_changes_due or self._player_changes_running or self._job_kind is not None:
@@ -2335,39 +2341,42 @@ class MainWindow(QMainWindow):
             logger.exception("could not read player_changes")
             return
         self._player_changes_running = True
-        total = player_changes.BatchResult()
+        self._player_changes_stop.clear()
 
-        def step(after_id: int):
+        def work():
+            total, retry = None, False
             try:
-                if store.closed:
-                    return finish()
-                part = player_changes.apply_batch(store, after_id)
-                total.merge(part)
+                total = player_changes.apply_all(store, should_stop=self._player_changes_stop.is_set,
+                                                 refresh_cache=False)
             except sqlite3.OperationalError as exc:
                 # moum player is writing (the library stays locked past the busy wait): the
                 # rows are still there - tried again on the next check
                 logger.info("player_changes not applied yet (%s); trying again later", exc)
-                self._player_changes_due = True
-                return finish()
-            except Exception:  # noqa: BLE001
+                retry = True
+            except Exception:  # noqa: BLE001 - a worker must never take the app down
                 logger.exception("applying player_changes failed")
-                return finish()
-            if part.full and part.last_id > after_id:
-                QTimer.singleShot(0, self, lambda: step(part.last_id))
-            else:
-                finish()
+            self._relay.player_changes_done.emit((store, total, retry))
+        self._player_changes_thread = threading.Thread(target=work, daemon=True, name="moum-player-changes")
+        self._player_changes_thread.start()
 
-        def finish():
-            self._player_changes_running = False
-            if total.applied or total.invalid or total.expired:
-                logger.info("moum player changes: %d applied, %d not usable, %d expired, %d kept",
-                            total.applied, total.invalid, total.expired, total.kept)
-            if total.changed:
-                if self._library_idle():
-                    self._refresh_library_view_keep_scroll()
-                else:
-                    self._player_changes_refresh_due = True
-        step(0)
+    def _on_player_changes_done(self, payload):
+        store, total, retry = payload
+        self._player_changes_running = False
+        self._player_changes_thread = None
+        if retry:
+            self._player_changes_due = True
+        if total is None or store.closed:
+            return
+        if total.applied or total.invalid or total.expired:
+            logger.info("moum player changes: %d applied, %d not usable, %d expired, %d kept",
+                        total.applied, total.invalid, total.expired, total.kept)
+        if total.rating_track_ids:
+            store.refresh_cached_tracks(total.rating_track_ids)
+        if total.changed:
+            if self._library_idle():
+                self._refresh_library_view_keep_scroll()
+            else:
+                self._player_changes_refresh_due = True
 
     def _start_requested_rescans(self):
         """Re-read the files another app (moum player) listed in rescan_requests after it
@@ -3499,6 +3508,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):  # noqa: N802 - Qt override
         self._external_watch.stop()
         self._job_cancel.set()
+        self._player_changes_stop.set()
+        if self._player_changes_thread is not None:
+            self._player_changes_thread.join(timeout=6)   # its batch ends within the busy wait
         try:
             self._persist_controller_edits(force=True)     # a grid edit still settling is not lost
         except Exception:  # noqa: BLE001 - closing must go on

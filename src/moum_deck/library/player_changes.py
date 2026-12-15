@@ -13,23 +13,34 @@ a newer moum player; dropped after KEEP_UNKNOWN_KIND_DAYS).
   playlist_delete  -         JSON {"key": "..."}
 
 One pass reads BATCH_ROWS rows at a time (id > the last id read), each batch in one
-BEGIN IMMEDIATE transaction, so rows kept for later never make a pass read the same rows again
-and a large first hand-over does not hold the window for long (the caller runs one batch per
-event-loop turn - see apply_batch).
+BEGIN IMMEDIATE transaction cut short after BATCH_SECONDS, so rows kept for later never make a
+pass read the same rows again and no batch holds the write lock for long.
+
+A pass runs on its own sqlite connection (open_side_connection), never on the store's shared
+connection and never under the store's lock: the window runs it on a worker thread, so waiting
+for moum player's write (up to the busy timeout) stops neither the window nor the store's other
+users (scan, analysis, track loads). Paths are matched through one PathIndex per pass (the
+Windows fold of every track path is built once, not once per path). The in-memory track list is
+patched afterwards by whoever owns it (refresh_cached_tracks; the window does it on its thread).
 """
 from __future__ import annotations
 
 import json
 import logging
 import re
+import sqlite3
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
-from .db import LibraryStore, track_id_for_rel_path
+from . import db as _db
+from .db import LibraryStore, fold_path
 
 logger = logging.getLogger(__name__)
 
 BATCH_ROWS = 500
+BATCH_SECONDS = 0.1          # one transaction stops after this much work (the rest: next batch)
 KEEP_MISSING_TRACK_DAYS = 30
 KEEP_UNKNOWN_KIND_DAYS = 90
 MAX_VALUE_BYTES = 1_000_000
@@ -50,6 +61,7 @@ class BatchResult:
     rating_track_ids: set[int] = field(default_factory=set)
     history_changed: bool = False
     playlists_changed: bool = False
+    own_commit_absorbed: bool = True   # every commit of the pass was hidden from the change poll
 
     def merge(self, other: "BatchResult"):
         self.last_id = other.last_id
@@ -61,10 +73,38 @@ class BatchResult:
         self.rating_track_ids |= other.rating_track_ids
         self.history_changed |= other.history_changed
         self.playlists_changed |= other.playlists_changed
+        self.own_commit_absorbed &= other.own_commit_absorbed
 
     @property
     def changed(self) -> bool:
         return bool(self.rating_track_ids) or self.history_changed or self.playlists_changed
+
+
+def exact_track_id(conn, rel_path: str) -> int | None:
+    """tracks.id with exactly this rel_path (the UNIQUE index: cheap)."""
+    row = conn.execute("SELECT id FROM tracks WHERE rel_path = ?", (rel_path,)).fetchone()
+    return row[0] if row is not None else None
+
+
+class PathIndex:
+    """find_track_for_rel_path's matching for a whole pass: the exact path first, then - on
+    Windows only - the path ignoring `\\` vs `/` and case, from a fold -> id table built on the
+    first miss (one read of the track paths per pass instead of one full scan per path)."""
+
+    def __init__(self):
+        self._folded: dict[str, int] | None = None
+
+    def lookup(self, conn, rel_path: str) -> int | None:
+        if not rel_path:
+            return None
+        track_id = exact_track_id(conn, rel_path)
+        if track_id is None and _db.FOLD_PATHS:
+            if self._folded is None:
+                self._folded = {}
+                for tid, rel in conn.execute("SELECT id, rel_path FROM tracks ORDER BY id"):
+                    self._folded.setdefault(fold_path(rel), tid)     # the lowest id wins, as before
+            track_id = self._folded.get(fold_path(rel_path))
+        return track_id
 
 
 class _Invalid(Exception):
@@ -106,71 +146,116 @@ def pending(store: LibraryStore) -> bool:
 
 
 def apply_batch(store: LibraryStore, after_id: int = 0, now: datetime | None = None,
-                limit: int = BATCH_ROWS) -> BatchResult:
-    """Apply the next `limit` rows with id > after_id, in one transaction."""
+                limit: int = BATCH_ROWS, *, conn: sqlite3.Connection | None = None,
+                paths: PathIndex | None = None, seconds: float = BATCH_SECONDS) -> BatchResult:
+    """Apply the next rows with id > after_id (at most `limit`, stopping after `seconds` of
+    work) in one transaction on `conn` (a side connection; one is opened and closed when not
+    given). Does not touch the store's connection, lock or caches."""
     now = now or datetime.now(timezone.utc)
     result = BatchResult(last_id=after_id)
     if not available(store):
         return result
-    with store.immediate_transaction() as cur:
-        rows = cur.execute(
-            "SELECT id, kind, rel_path, value, requested_at FROM player_changes "
-            "WHERE id > ? ORDER BY id LIMIT ?", (after_id, limit)).fetchall()
-        result.full = len(rows) >= limit
-        done: list[int] = []
-        for row in rows:
-            row_id, kind = row[0], row[1]
-            result.last_id = max(result.last_id, row_id)
-            cur.execute("SAVEPOINT player_change")
-            try:
-                outcome = _apply_row(store, cur, row, now, result)
-            except _Invalid as exc:
-                cur.execute("ROLLBACK TO player_change")
-                logger.warning("player_changes row %s (%s) not used: %s", row_id, kind, exc)
-                outcome = "invalid"
-            except Exception:  # noqa: BLE001 - one bad row must not stop the others
-                cur.execute("ROLLBACK TO player_change")
-                logger.warning("player_changes row %s (%s) failed; dropped", row_id, kind, exc_info=True)
-                outcome = "invalid"
-            cur.execute("RELEASE player_change")
-            if outcome == "applied":
-                result.applied += 1
-                done.append(row_id)
-            elif outcome == "invalid":
-                result.invalid += 1
-                done.append(row_id)
-            elif outcome == "expired":
-                result.expired += 1
-                done.append(row_id)
+    own = conn is None
+    if own:
+        conn = store.open_side_connection()
+    paths = paths or PathIndex()
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE")
+        changes_before = conn.total_changes
+        try:
+            # while this connection holds the write lock nobody else can commit: a poll value
+            # equal to the store's last one means no outside change is waiting to be seen
+            clean = store.data_version_unchanged()
+            started = time.monotonic()
+            rows = cur.execute(
+                "SELECT id, kind, rel_path, value, requested_at FROM player_changes "
+                "WHERE id > ? ORDER BY id LIMIT ?", (after_id, limit)).fetchall()
+            result.full = len(rows) >= limit
+            done: list[int] = []
+            for n, row in enumerate(rows):
+                if n and time.monotonic() - started > seconds:
+                    result.full = True             # the rest in the next batch
+                    break
+                row_id, kind = row[0], row[1]
+                result.last_id = max(result.last_id, row_id)
+                cur.execute("SAVEPOINT player_change")
+                try:
+                    outcome = _apply_row(store, cur, row, now, result, paths)
+                except _Invalid as exc:
+                    cur.execute("ROLLBACK TO player_change")
+                    logger.warning("player_changes row %s (%s) not used: %s", row_id, kind, exc)
+                    outcome = "invalid"
+                except Exception:  # noqa: BLE001 - one bad row must not stop the others
+                    cur.execute("ROLLBACK TO player_change")
+                    logger.warning("player_changes row %s (%s) failed; dropped", row_id, kind, exc_info=True)
+                    outcome = "invalid"
+                cur.execute("RELEASE player_change")
+                if outcome == "applied":
+                    result.applied += 1
+                    done.append(row_id)
+                elif outcome == "invalid":
+                    result.invalid += 1
+                    done.append(row_id)
+                elif outcome == "expired":
+                    result.expired += 1
+                    done.append(row_id)
+                else:
+                    result.kept += 1
+            for i in range(0, len(done), 500):
+                part = done[i:i + 500]
+                cur.execute(f"DELETE FROM player_changes WHERE id IN ({','.join('?' * len(part))})", part)
+            if conn.total_changes != changes_before:
+                result.own_commit_absorbed = store.commit_side_write(conn, absorb=clean)
             else:
-                result.kept += 1
-        for i in range(0, len(done), 500):
-            part = done[i:i + 500]
-            cur.execute(f"DELETE FROM player_changes WHERE id IN ({','.join('?' * len(part))})", part)
+                conn.commit()                      # nothing written: nothing for the poll to see
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+    finally:
+        if own:
+            conn.close()
     return result
 
 
-def apply_all(store: LibraryStore, now: datetime | None = None, limit: int = BATCH_ROWS) -> BatchResult:
-    """Every batch in a row (tests, scripts); the window runs apply_batch one batch per turn."""
+def apply_all(store: LibraryStore, now: datetime | None = None, limit: int = BATCH_ROWS, *,
+              should_stop: Callable[[], bool] | None = None, refresh_cache: bool = True) -> BatchResult:
+    """One pass: every batch in a row on one side connection and one PathIndex. The window
+    runs it on a worker thread with refresh_cache=False and patches the cached tracks on its
+    own thread (refresh_cached_tracks) when the pass is over."""
     total = BatchResult()
+    if not available(store):
+        return total
     after = 0
-    while True:
-        part = apply_batch(store, after, now=now, limit=limit)
-        total.merge(part)
-        if not part.full or part.last_id <= after:
-            return total
-        after = part.last_id
+    conn = store.open_side_connection()
+    paths = PathIndex()
+    try:
+        while True:
+            part = apply_batch(store, after, now=now, limit=limit, conn=conn, paths=paths)
+            total.merge(part)
+            if not part.full or part.last_id <= after or (should_stop and should_stop()):
+                break
+            after = part.last_id
+    finally:
+        conn.close()
+    if refresh_cache and total.rating_track_ids:
+        store.refresh_cached_tracks(total.rating_track_ids)
+    return total
 
 
 def _keep_or_expire(requested: datetime, now: datetime, days: int) -> str:
     return "expired" if now - requested > timedelta(days=days) else "kept"
 
 
-def _apply_row(store: LibraryStore, cur, row, now: datetime, result: BatchResult) -> str:
+def _apply_row(store: LibraryStore, cur, row, now: datetime, result: BatchResult, paths: PathIndex) -> str:
     _row_id, kind, rel_path, value, requested_at = row
     requested = _parse_time(requested_at)
     if requested is None:
         raise _Invalid(f"requested_at is not an ISO time: {requested_at!r}")
+    if requested - now > FUTURE_SLACK:
+        raise _Invalid(f"requested_at is in the future: {requested_at!r}")   # would never expire
     if value is not None and len(str(value).encode("utf-8", "replace")) > MAX_VALUE_BYTES:
         raise _Invalid("value larger than 1 MB")
     if kind not in KNOWN_KINDS:
@@ -179,11 +264,10 @@ def _apply_row(store: LibraryStore, cur, row, now: datetime, result: BatchResult
         text = str(value).strip() if value is not None else ""
         if not _RATING.match(text):
             raise _Invalid(f"rating is not 0-5: {value!r}")
-        track_id = track_id_for_rel_path(cur, rel_path or "")
+        track_id = paths.lookup(cur, rel_path or "")
         if track_id is None:
             return _keep_or_expire(requested, now, KEEP_MISSING_TRACK_DAYS)
         cur.execute("UPDATE tracks SET rating = ? WHERE id = ?", (int(text), track_id))
-        store.refresh_cached_track(cur, track_id)
         result.rating_track_ids.add(track_id)
         return "applied"
     if kind == "played":
@@ -192,10 +276,12 @@ def _apply_row(store: LibraryStore, cur, row, now: datetime, result: BatchResult
             raise _Invalid(f"played time is not an ISO time: {value!r}")
         if played - now > FUTURE_SLACK:
             raise _Invalid(f"played time is in the future: {value!r}")
-        track_id = track_id_for_rel_path(cur, rel_path or "")
+        track_id = paths.lookup(cur, rel_path or "")
         if track_id is None:
             return _keep_or_expire(requested, now, KEEP_MISSING_TRACK_DAYS)
-        stamp = str(value).strip()
+        # one spelling (UTC, isoformat): the history sorts by this text, and "Z" / "+00:00" /
+        # "+09:00" for the same moment must count as the same play
+        stamp = played.astimezone(timezone.utc).isoformat()
         if store.has_history_source:
             if cur.execute("SELECT 1 FROM play_history WHERE track_id = ? AND played_at = ? AND source = ?",
                            (track_id, stamp, store.HISTORY_SOURCE_PLAYER)).fetchone() is None:
@@ -225,7 +311,7 @@ def _apply_row(store: LibraryStore, cur, row, now: datetime, result: BatchResult
     ids: list[int] = []
     seen: set[int] = set()
     for rel in tracks:
-        tid = track_id_for_rel_path(cur, rel)
+        tid = paths.lookup(cur, rel)
         if tid is not None and tid not in seen:       # a track the deck lacks is left out
             seen.add(tid)
             ids.append(tid)
