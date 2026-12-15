@@ -33,6 +33,14 @@ def _beat_err_ms(grid, truth) -> float:
     (lambda: gc.boom_bap(), 88.0),                         # must stay 88, not 176
     (lambda: gc.dnb(bpm=172.0, seed=14), 172.0),           # must stay 172, not 86
     (lambda: gc.dubstep(), 140.0),                         # half-time stays 140
+    (lambda: gc.boom_bap(bpm=86.0, seed=61, jitter_ms=7.0, swing=0.56), 86.0),   # 8th hats at the slow tempo: not 172
+    (lambda: gc.dnb(bpm=172.0, seed=62), 172.0),           # two-step
+    (lambda: gc.hardcore(), 164.0),
+    (lambda: gc.jersey(), 140.0),
+    (lambda: gc.dnb_halftime(), 172.0),                    # kick 1, snare 3 - but 16th hats: stays 172, not 86
+    (lambda: gc.dnb_halftime(bpm=170.0, seed=57), 170.0),
+    (lambda: gc.kick13_snare3(), 164.0),                   # kick on fast 1 and 3 + snare on 3: stays 164, not 82
+    (lambda: gc.kick13_snare3(bpm=168.0, seed=58), 168.0),
 ])
 def test_tempo_octave(make, bpm):
     x, sr, truth = make()
@@ -50,6 +58,11 @@ def test_tempo_octave(make, bpm):
     lambda: gc.dubstep(),
     lambda: gc.live_steady(bpm=126.0, seed=41, jitter_ms=8.0, pickup=2),
     lambda: gc.live_steady(bpm=88.0, seed=42, jitter_ms=10.0, pickup=3),
+    lambda: gc.kick_bar_only(),                            # only a kick on beat 1
+    lambda: gc.hardcore(),
+    lambda: gc.jersey(),
+    lambda: gc.dnb_halftime(),
+    lambda: gc.kick13_snare3(),
 ])
 def test_bar_lines_land_on_beat_one(make):
     x, sr, truth = make()
@@ -82,3 +95,16 @@ def test_display_beats_start_at_the_track_start_and_know_the_bar():
     assert bar == 2 and times[bar] == pytest.approx(1.4)
     times, bar = BeatGrid(bpm=120.0, first_beat_sec=0.2, beat_period_sec=0.5).display_beats(2.0)
     assert bar == 0 and times[0] == pytest.approx(0.2)
+
+
+def test_bar_phase_stays_on_the_detectors_beat_without_clear_evidence(monkeypatch):
+    """The beat the detector took for the first one (phi0) is the answer unless the bars show
+    another position clearly (paired t > 4); with 4 identical flat beats nothing does."""
+    from moum_deck.audio import analysis
+    x, sr, _ = gc.house()
+    st = analysis._structure_features(x, sr)
+    for phi0 in range(4):
+        flat = analysis._Structure(**{**st.__dict__, "low_on": np.ones_like(st.low_on) * 0.5,
+                                      "mid_on": np.ones_like(st.mid_on) * 0.5,
+                                      "loud": np.zeros_like(st.loud), "chroma": np.ones_like(st.chroma)})
+        assert analysis._bar_phase(flat, 0.2, 0.5, phi0) == phi0

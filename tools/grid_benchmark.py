@@ -41,11 +41,12 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--old", action="store_true")
+    ap.add_argument("--genres", action="store_true", help="the genre cases of the bar-phase / octave rules")
     ap.add_argument("--json")
     a = ap.parse_args()
     fn = analysis.detect_bpm_and_grid if a.old else analysis.analyse_beat_grid
     rows = []
-    for make in (gc.CHECK if a.check else gc.TRACKS):
+    for make in (gc.GENRES if a.genres else gc.CHECK if a.check else gc.TRACKS):
         x, sr, truth = make()
         t0 = time.perf_counter()
         grid = fn(x, sr)
