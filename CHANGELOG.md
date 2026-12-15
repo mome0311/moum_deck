@@ -15,6 +15,8 @@ moum player に関係する行には **「moum player に影響」** と付け�
   `origin_key` ごとに 1 つ（部分一意索引 `playlists_player_key`）。`play_history(track_id, played_at)` に索引を足した。
 - rel_path の照合を1つにまとめた（`rescan_requests` も同じ）。Windows では `\` と `/`、大文字小文字の違いを無視して探し直す。
 - スキャンで飛ばした `_original` フォルダーの数を知らせるようにした。前の版で取り込まれていた `_original` 内の曲は、一度だけ「ライブラリから外しますか」と聞く（再生中は聞かない、フォルダー名を最大3つ表示）。外した曲はデッキからも外れる。音楽ファイルは消さない。
+- **moum player に影響**: moum player から来たプレイリストを moum deck で削除するとき、「ここで消しても moum player が次に送ると戻る、完全に消すには moum player で削除」と確認する（既定は「いいえ」）。
+- 一時停止中のデッキをスクラッチ・ジョグで操作している間も「再生中」と同じ扱いにし、スキャン後の _original の確認を出さない。
 
 ## 2.2.1（2026-12-15）
 

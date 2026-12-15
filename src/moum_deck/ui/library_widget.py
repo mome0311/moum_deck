@@ -1386,7 +1386,7 @@ class LibraryWidget(QWidget):
         rename_action = None if player else menu.addAction(tr("Rename..."))
         duplicate_action = menu.addAction(tr("Duplicate to edit")) if player else None
         delete_action = menu.addAction(tr("Delete"))
-        chosen = menu.exec(global_pos)
+        chosen = self._exec_menu(menu, global_pos)
         if chosen is None:
             return
         if chosen is export_action:
@@ -1398,6 +1398,23 @@ class LibraryWidget(QWidget):
             if ok and name.strip():
                 self.rename_playlist_requested.emit(playlist_id, name.strip())
         elif chosen is delete_action:
-            confirm = QMessageBox.question(self, tr("Delete playlist"), tr("Delete this playlist? Tracks themselves are not deleted."))
-            if confirm == QMessageBox.Yes:
+            if self._confirm_delete_playlist(current_name, player):
                 self.delete_playlist_requested.emit(playlist_id)
+
+    def _exec_menu(self, menu, global_pos):
+        """Show a right-click menu and return the chosen action (tests stand in for it)."""
+        return menu.exec(global_pos)
+
+    def _confirm_delete_playlist(self, name: str, player: bool) -> bool:
+        """Ask before deleting. moum player's playlist comes back the next time moum player
+        sends it, so say where to delete it for good (default: keep it)."""
+        if player:
+            text = tr('"{name}" comes from moum player. If you delete it here, it comes back the '
+                      'next time moum player sends it - delete it in moum player to remove it for '
+                      'good.\n\nDelete it here anyway? Tracks themselves are not deleted.', name=name)
+            answer = QMessageBox.question(self, tr("Delete playlist"), text,
+                                          QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        else:
+            answer = QMessageBox.question(self, tr("Delete playlist"),
+                                          tr("Delete this playlist? Tracks themselves are not deleted."))
+        return answer == QMessageBox.Yes

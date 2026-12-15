@@ -361,6 +361,11 @@ JA_LIBRARY = {
     "Rename playlist": "プレイリスト名の変更",
     "Delete playlist": "プレイリストを削除",
     "Delete this playlist? Tracks themselves are not deleted.": "このプレイリストを削除しますか？トラック自体は削除されません。",
+    ('"{name}" comes from moum player. If you delete it here, it comes back the '
+     'next time moum player sends it - delete it in moum player to remove it for '
+     'good.\n\nDelete it here anyway? Tracks themselves are not deleted.'):
+        ('「{name}」は moum player のプレイリストです。ここで削除しても、moum player が次にこのプレイリストを送ると戻ります。'
+         '完全に消すには moum player で削除してください。\n\nここで削除しますか？トラック自体は削除されません。'),
     # column headers
     "TITLE": "タイトル",
     "ARTIST": "アーティスト",
