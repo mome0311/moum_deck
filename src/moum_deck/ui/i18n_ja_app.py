@@ -325,6 +325,10 @@ JA_LIBRARY = {
     "Album order": "アルバム順",
     "Search title, artist, genre, key": "タイトル、アーティスト、ジャンル、キーで検索",
     "ANALYZE ALL": "すべて解析",
+    "Analyze all": "すべて解析",
+    ("A deck is playing. Analysing every track not analysed yet keeps the computer busy "
+     "for a while and can make the sound stutter.\n\nStart now?"):
+        "デッキが再生中です。未解析の曲をすべて解析すると、しばらくパソコンに負荷がかかり、音が途切れることがあります。\n\n今すぐ始めますか？",
     "Analyse BPM / key / waveform of every track not analysed yet": "未解析のすべてのトラックのBPM・キー・波形を解析します",
     "SETLIST IMAGE...": "セットリスト画像...",
     "Export this playlist as a setlist image": "このプレイリストをセットリスト画像として書き出します",
