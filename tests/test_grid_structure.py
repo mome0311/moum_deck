@@ -50,6 +50,9 @@ def _beat_err_ms(grid, truth) -> float:
     (lambda: gc.boom_bap_noisy_snare(bpm=84.0, seed=82), 84.0),
     (lambda: gc.boom_bap_noisy_snare(bpm=90.0, seed=83), 90.0),
     (lambda: gc.boom_bap_noisy_snare(bpm=86.0, seed=84, bass=True), 86.0),
+    (lambda: gc.trap(), 80.0),                             # a trap with the snare every 1.5 s is counted at 80, not 160
+    (lambda: gc.trap(bpm=82.0, seed=92), 82.0),
+    (lambda: gc.trap(bpm=80.0, seed=94), 80.0),
 ])
 def test_tempo_octave(make, bpm):
     x, sr, truth = make()
