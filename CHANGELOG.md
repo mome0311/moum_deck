@@ -4,7 +4,7 @@
 moum player に関係する行には **「moum player に影響」** と付ける。
 取り決めは `tests/test_player_contract.py` で固定している。
 
-## 次の版（未リリース）
+## 2.3.0（2026-12-15）
 
 - 初めて起動したとき（設定ファイルがないとき）はダークテーマで始まる。すでにテーマを選んでいる人（今ライトの人も）の設定はそのまま。
 - **moum player に影響**: 起動中の受け渡し（D-4）。`player_changes` 表（id, kind, rel_path, value, requested_at, source）を足した。
