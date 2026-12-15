@@ -21,12 +21,20 @@ logger = logging.getLogger(__name__)
 # why MIDI ports cannot be listed at all (no MIDI backend, e.g. python-rtmidi missing on a
 # Python it has no build for), None while listing works: shown in Settings > Controllers
 _backend_problem: str | None = None
+# True when that is because the MIDI library itself could not be imported (python-rtmidi not
+# installed, or no build for this Python); False for any other error (e.g. CoreMIDI failing)
+_backend_missing = False
 
 
 def backend_problem() -> str | None:
     """Why the last MIDI port listing failed (MIDI cannot be used at all), None when it
     worked or has not run yet."""
     return _backend_problem
+
+
+def backend_missing() -> bool:
+    """True when the last failed listing was the MIDI library failing to import."""
+    return _backend_problem is not None and _backend_missing
 LED_RESEND_SEC = 2.0   # re-send an unchanged LED this often (device may have reset it)
 
 
@@ -104,7 +112,7 @@ class GenericMidiDriver:
         # python-rtmidi's CoreMIDI backend (macOS) reported a port's name as None while
         # several controller managers were polling at once, and a None name broke the
         # device list. Nameless ports are dropped either way.
-        global _backend_problem
+        global _backend_problem, _backend_missing
         with _ENUMERATE_LOCK:
             try:
                 names = mido.get_input_names()
@@ -113,6 +121,7 @@ class GenericMidiDriver:
                 if problem != _backend_problem:
                     logger.warning("MIDI controllers unavailable: %s", problem)   # once, not every scan
                 _backend_problem = problem
+                _backend_missing = isinstance(exc, ImportError)
                 return []
             _backend_problem = None
         return [n for n in names if isinstance(n, str) and n]

@@ -119,6 +119,12 @@ JA_MAIN = {
         "MIDI コントローラーは使えません: MIDI の部品（python-rtmidi）を読み込めませんでした。"
         "対応していない Python（Python 3.13 など）で起動したときに起こります。インストーラー版には"
         "含まれています。HID のコントローラーは使えます。",
+    "MIDI controllers can't be used right now: the system's MIDI service reported an "
+    "error. moum deck tries again by itself; if this stays, restart moum deck. "
+    "HID controllers still work.":
+        "今は MIDI コントローラーが使えません: OS の MIDI 機能がエラーを返しました。"
+        "moum deck が自動でやり直します。直らない場合は moum deck を起動し直してください。"
+        "HID のコントローラーは使えます。",
     "Scanning a folder another app added: {path}": "他のアプリが追加したフォルダをスキャンしています: {path}",
     "{mount} was written by a newer moum deck. It can be read, but update this app to be safe.":
         "{mount}は新しいバージョンのmoum deckで作成されています。読み込めますが、安全のためアプリを更新してください。",

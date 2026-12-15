@@ -601,9 +601,15 @@ class SettingsPage(QWidget):
         problem = self.manager.midi_unavailable() if self.manager is not None else None
         self.midi_problem_label = None
         if problem:
-            note = label(tr("MIDI controllers can't be used: the MIDI library (python-rtmidi) could not be loaded. "
-                            "This happens on a Python it has no build for, such as Python 3.13; the installer "
-                            "version includes it. HID controllers still work."), 13, 600, theme.WARNING)
+            if self.manager.midi_library_missing():
+                text = tr("MIDI controllers can't be used: the MIDI library (python-rtmidi) could not be loaded. "
+                          "This happens on a Python it has no build for, such as Python 3.13; the installer "
+                          "version includes it. HID controllers still work.")
+            else:
+                text = tr("MIDI controllers can't be used right now: the system's MIDI service reported an "
+                          "error. moum deck tries again by itself; if this stays, restart moum deck. "
+                          "HID controllers still work.")
+            note = label(text, 13, 600, theme.CAUTION_TEXT)
             note.setWordWrap(True)
             note.setToolTip(problem)
             self.midi_problem_label = note

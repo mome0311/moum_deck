@@ -40,6 +40,7 @@ LIGHT = {
     "LOOP_ON_TEXT": "#ffffff",  # text on a LOOP fill
     "METER_HOT": "#f08a00",     # level meter: hot zone (about -6..-1 dBFS)
     "METER_CLIP": "#e5322d",    # level meter: clip zone (above about -1 dBFS) / peak
+    "CAUTION_TEXT": "#b3500b",  # a caution written on a tile (something does not work)
     "WAVE_LOW": "#26344d",      # kick / bass: ink navy, the widest layer at the back
     "WAVE_MID": "#cf7449",      # vocals / snares / synths: terracotta, in front of the low body
     "WAVE_HIGH": "#f7eadb",     # hi-hats / air: unbleached cream core, in front
@@ -65,6 +66,7 @@ DARK = {
     "LOOP_ON_TEXT": "#062312",
     "METER_HOT": "#ff9d1f",
     "METER_CLIP": "#ff4a42",
+    "CAUTION_TEXT": "#ffae4d",
     "WAVE_LOW": "#3f68b8",
     "WAVE_MID": "#e0885a",
     "WAVE_HIGH": "#efe0cc",

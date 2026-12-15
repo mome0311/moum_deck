@@ -68,3 +68,33 @@ def test_settings_shows_nothing_when_midi_works(qtbot, monkeypatch):
     page = SettingsPage(m.settings, m)
     qtbot.addWidget(page)
     assert page.midi_problem_label is None
+
+
+def test_another_midi_error_gets_the_general_line_not_the_python_hint(qtbot, monkeypatch):
+    from moum_deck.ui.settings_dialog import SettingsPage
+
+    def coremidi_hiccup(*_a, **_k):
+        raise RuntimeError("MIDIClientCreate failed (-50)")
+
+    monkeypatch.setattr(midi_driver.mido, "get_input_names", coremidi_hiccup)
+    m = _manager(monkeypatch)
+    assert m.midi_unavailable() and not m.midi_library_missing()
+    page = SettingsPage(m.settings, m)
+    qtbot.addWidget(page)
+    text = page.midi_problem_label.text()
+    assert "python-rtmidi" not in text and "3.13" not in text
+    assert "tries again by itself" in text and "HID" in text
+    assert "MIDIClientCreate failed" in page.midi_problem_label.toolTip()
+
+
+def test_the_line_is_written_in_the_caution_colour(qtbot, monkeypatch):
+    from moum_deck.ui import theme
+    from moum_deck.ui.settings_dialog import SettingsPage
+
+    monkeypatch.setattr(midi_driver.mido, "get_input_names", _no_backend)
+    m = _manager(monkeypatch)
+    page = SettingsPage(m.settings, m)
+    qtbot.addWidget(page)
+    style = page.midi_problem_label.styleSheet().lower()
+    assert theme.CAUTION_TEXT.lower() in style
+    assert theme.WARNING.lower() not in style        # the blue "track ending" colour

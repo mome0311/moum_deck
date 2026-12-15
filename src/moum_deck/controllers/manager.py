@@ -171,6 +171,10 @@ class ControllerManager:
         when MIDI works. HID controllers are not affected."""
         return midi_driver.backend_problem()
 
+    def midi_library_missing(self) -> bool:
+        """midi_unavailable() is because the MIDI library could not be loaded at all."""
+        return midi_driver.backend_missing()
+
     def set_device_enabled(self, cid: str, enabled: bool):
         self.settings.device_enabled[cid] = bool(enabled)
         self.settings.save()
