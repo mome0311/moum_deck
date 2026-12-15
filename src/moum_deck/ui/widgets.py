@@ -85,9 +85,15 @@ class Tile(QFrame):
 class TwoLineHeading(QWidget):
     """Same size, weight 800: line 1 ink, line 2 soft. line-height ~1.02."""
 
-    def __init__(self, line1: str = "", line2: str = "", px: int = 22, parent=None, spacing_em: float = -0.02):
+    def __init__(self, line1: str = "", line2: str = "", px: int = 22, parent=None, spacing_em: float = -0.02,
+                 wrap_first: bool = False):
         super().__init__(parent)
         self._l1, self._l2 = line1, line2
+        # wrap_first (deck title): a line 1 too long for the width wraps onto line 2 (line 2 is
+        # then not shown); whatever is not shown in full is in the tooltip
+        self._wrap_first = wrap_first
+        self._hint = ""
+        self._tip = ""
         self._tr_lines = tuple((t.src, t.kw) if isinstance(t, TrStr) else None for t in (line1, line2))
         self._font = tight(theme.font(px, 800), spacing_em)
         self._px = px
@@ -100,12 +106,65 @@ class TwoLineHeading(QWidget):
             self._l1, self._l2 = line1, line2
             self.updateGeometry()
             self.update()
+        self._refresh_tip()
 
     def set_px(self, px: int):
         self._font = tight(theme.font(px, 800), -0.02)
         self._px = px
         self.setFixedHeight(int(px * 2.08) + 2)
         self.update()
+        self._refresh_tip()
+
+    def _split_to_fit(self, fm: QFontMetrics, text: str, width: int) -> tuple[str, str]:
+        """The longest start of text that fits width, at a space if there is one (else at a
+        character, e.g. Japanese titles), and the rest."""
+        if fm.horizontalAdvance(text) <= width:
+            return text, ""
+        cut = 0
+        for i in range(1, len(text) + 1):
+            if fm.horizontalAdvance(text[:i]) > width:
+                break
+            cut = i
+        space = text.rfind(" ", 0, cut + 1)
+        if space > 0:
+            cut = space
+        cut = max(cut, 1)
+        return text[:cut].rstrip(), text[cut:].lstrip()
+
+    def shown_lines(self, width: int | None = None) -> list[tuple[str, str]]:
+        """(text, colour) of the two lines as painted at this width (texts already elided)."""
+        fm = QFontMetrics(self._font)
+        w = self.width() if width is None else width
+        if self._wrap_first and fm.horizontalAdvance(self._l1) > w:
+            first, rest = self._split_to_fit(fm, self._l1, w)
+            lines = ((first, theme.INK), (rest, theme.INK))
+        else:
+            lines = ((self._l1, theme.INK), (self._l2, theme.SOFT))
+        return [(fm.elidedText(t, Qt.ElideRight, w), c) for t, c in lines]
+
+    def is_cut(self) -> bool:
+        """True when part of either line is not shown (elided, or line 2 given way to a wrap)."""
+        shown = "".join(t for t, _ in self.shown_lines()).replace(" ", "")
+        full = (self._l1 + self._l2).replace(" ", "")
+        return shown != full
+
+    def set_hint(self, hint: str):
+        """The tooltip's own hint (e.g. how to drag the track); the full lines go above it
+        when the heading is cut."""
+        self._hint = hint
+        self._tip = None
+        self._refresh_tip()
+
+    def _refresh_tip(self):
+        full = "\n".join(t for t in (self._l1, self._l2.strip()) if t) if self._wrap_first and self.is_cut() else ""
+        tip = "\n\n".join(t for t in (full, self._hint) if t)
+        if tip != self._tip:
+            self._tip = tip
+            self.setToolTip(tip)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        self._refresh_tip()
 
     def sizeHint(self):  # noqa: N802
         fm = QFontMetrics(self._font)
@@ -121,10 +180,8 @@ class TwoLineHeading(QWidget):
         p.setFont(self._font)
         fm = QFontMetrics(self._font)
         line_h = self._px * 1.04
-        w = self.width()
-        for i, (text, color) in enumerate(((self._l1, theme.INK), (self._l2, theme.SOFT))):
+        for i, (elided, color) in enumerate(self.shown_lines()):
             p.setPen(_qc(color))
-            elided = fm.elidedText(text, Qt.ElideRight, w)
             baseline = i * line_h + (line_h + fm.ascent() - fm.descent()) / 2
             p.drawText(QPointF(0, baseline), elided)
         p.end()
