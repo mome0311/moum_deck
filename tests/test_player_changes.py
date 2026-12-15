@@ -693,6 +693,21 @@ def test_the_store_counts_the_writes_in_flight(lib):
     assert store.writers_waiting == 0
 
 
+def test_a_folder_scan_write_is_counted_as_a_writer_too(lib, monkeypatch):
+    from moum_deck.library import db as dbmod
+
+    store, _, _ = lib
+    seen = []
+    real = type(store)._upsert_statement
+    monkeypatch.setattr(type(store), "_upsert_statement",
+                        lambda self, t: (seen.append(self.writers_waiting), real(self, t))[1])
+    track = store.get_track_by_path(store.all_tracks()[0].rel_path) if hasattr(store, "all_tracks") else None
+    assert track is not None
+    store.write_scanned([(track, 1.0)])
+    assert seen and all(n == 1 for n in seen)
+    assert store.writers_waiting == 0
+
+
 def test_a_big_playlist_is_looked_up_before_the_write_lock(lib, monkeypatch):
     store, db, music = lib
     names = [str(music / f"{n}.flac") for n in "abc"] * 100 + [str(music / "gone.flac")]

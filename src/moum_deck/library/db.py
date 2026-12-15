@@ -725,7 +725,7 @@ class LibraryStore:
             return []
         deadline = time.monotonic() + SCAN_WRITE_GIVE_UP_SEC
         while True:
-            with self._lock:
+            with self._writing(), self._lock:      # counted as a writer while it holds / waits for the lock
                 rows = None
                 try:
                     self._conn.execute(f"PRAGMA busy_timeout = {SCAN_WRITE_WAIT_MS}")
