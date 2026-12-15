@@ -188,7 +188,8 @@ ORIGINAL_DIR = "_original"
 
 
 def in_original_folder(rel_path: str) -> bool:
-    """The file sits inside one of moum player's "_original" folders (any level)."""
+    """The file sits inside one of moum player's "_original" folders (any level of the path
+    given: pass the part *below* a scanned folder, as scans only skip the ones inside it)."""
     parts = re.split(r"[\\/]", rel_path or "")[:-1]
     return any(part.lower() == ORIGINAL_DIR for part in parts)
 

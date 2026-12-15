@@ -61,6 +61,35 @@ def is_under(file_path: str, folder: str) -> bool:
     return _norm(file_path).startswith(_folder_prefix(folder))
 
 
+def _below(file_path: str, folder: str) -> str:
+    """`file_path` relative to `folder` (which must contain it)."""
+    return _norm(file_path)[len(_folder_prefix(folder)):]
+
+
+def tracks_in_skipped_original(store: LibraryStore) -> list:
+    """Tracks a scan would leave out today because they sit in an "_original" folder *inside*
+    a scanned folder (listed by scans before those folders were skipped). The same rule as the
+    scan: only the part of the path below the scanned folder counts, so a folder chosen by
+    its own "_original/..." name keeps its tracks. A track kept only if every scanned folder
+    that contains it skips it, and none listed by an import (an import still lists it)."""
+    from .scanner import in_original_folder
+
+    rows = store.list_source_rows()
+    folders = [r["path"] for r in rows if r["kind"] == KIND_FOLDER and r["path"]]
+    imported: set[int] = set()
+    for r in rows:
+        if r["kind"] != KIND_FOLDER:
+            imported |= store.source_track_ids(r["id"])
+    out = []
+    for t in store.all_tracks():
+        if t.id in imported or not t.rel_path:
+            continue
+        roots = [f for f in folders if is_under(t.rel_path, f)]
+        if roots and all(in_original_folder(_below(t.rel_path, f)) for f in roots):
+            out.append(t)
+    return out
+
+
 def find_folder_source(store: LibraryStore, folder, exclude_id: int | None = None) -> dict | None:
     """The recorded folder source that is `folder` written another way (case, slashes, a
     trailing separator: compared as _norm), or None."""

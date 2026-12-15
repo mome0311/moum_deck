@@ -2864,14 +2864,15 @@ class MainWindow(QMainWindow):
 
     def _offer_original_cleanup(self):
         """Tracks listed from moum player's "_original" folders by scans before they were left
-        out: ask once whether to take them out of the library (default: keep them)."""
-        from ..library.scanner import in_original_folder
-
+        out: ask once whether to take them out of the library (default: keep them). Not while
+        a deck is playing (the question is modal): the next scan asks instead."""
         if self.settings.original_cleanup_asked:
+            return
+        if any(d.playing for d in self.audio_engine.mixer.decks.values()):
             return
         store = self.library.stores["local"][0]
         try:
-            found = [t for t in store.all_tracks() if in_original_folder(t.rel_path)]
+            found = library_sources.tracks_in_skipped_original(store)
         except Exception:  # noqa: BLE001 - a closed / unreadable store: ask another time
             logger.debug("original-folder check skipped", exc_info=True)
             return
@@ -2879,18 +2880,27 @@ class MainWindow(QMainWindow):
             return
         self.settings.original_cleanup_asked = True
         self._save_settings_safely()
+        folders: list[str] = []
+        for t in found:
+            folder = str(Path(t.rel_path).parent)
+            if folder not in folders:
+                folders.append(folder)
+        shown = "\n".join(f"  {f}" for f in folders[:3])
+        if len(folders) > 3:
+            shown += "\n  " + tr("... and {n} more folder(s)", n=len(folders) - 3)
         answer = QMessageBox.question(
             self, tr("Tracks in _original folders"),
             tr("{n} track(s) in the library are in \"_original\" folders - the spare copies moum player "
                "keeps next to your music. Scans now leave these folders out.\n\n"
                "Take them out of the library? Their hot cues, loops, beat grid and play history in "
                "moum deck go with them, and they leave your playlists. The music files are not touched.",
-               n=len(found)),
+               n=len(found)) + "\n\n" + shown,
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return
-        for t in found:
-            store.delete_track(t.id)
+        ids = [t.id for t in found]
+        store.delete_tracks(ids)
+        self._detach_removed_tracks(set(ids))
         self._refresh_library_view_keep_scroll()
         self.statusBar().showMessage(tr("Took {n} track(s) in _original folders out of the library", n=len(found)), 6000)
 

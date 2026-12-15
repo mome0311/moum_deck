@@ -440,6 +440,7 @@ JA_LIBRARY = {
     " - skipped {k} _original folder(s) (moum player's spare copies)":
         "（_original フォルダーを {k} 件飛ばしました。moum player の元ファイルの置き場所です）",
     "Tracks in _original folders": "_original フォルダー内の曲",
+    "... and {n} more folder(s)": "…ほか {n} フォルダー",
     ('{n} track(s) in the library are in "_original" folders - the spare copies moum player '
      'keeps next to your music. Scans now leave these folders out.\n\n'
      'Take them out of the library? Their hot cues, loops, beat grid and play history in '

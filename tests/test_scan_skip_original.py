@@ -127,3 +127,87 @@ def test_yes_takes_the_listed_tracks_out(qapp, tmp_path, monkeypatch):
         assert "_original" in w.statusBar().currentMessage()
     finally:
         _close(w)
+
+
+def test_only_original_folders_below_a_scanned_folder_count(tmp_path):
+    """The same rule as the scan: a folder chosen by its own ".../_original/house" path keeps
+    its tracks; an _original inside a scanned folder is what the scan leaves out."""
+    from moum_deck.library import sources
+    from moum_deck.library.models import Track
+
+    house = tmp_path / "_original" / "house"
+    music = tmp_path / "music"
+    store = LibraryStore(tmp_path / "lib.db")
+    sources.record_folder(store, house)
+    sources.record_folder(store, music)
+    for p in (house / "a.wav", house / "sub" / "b.wav", music / "c.wav", music / "_Original" / "d.wav"):
+        store.upsert_track(Track(id=None, rel_path=str(p), title=p.stem))
+    found = sorted(t.title for t in sources.tracks_in_skipped_original(store))
+    assert found == ["d"]
+    store.close()
+
+
+def test_a_track_another_scanned_folder_still_reads_is_kept(tmp_path):
+    from moum_deck.library import sources
+    from moum_deck.library.models import Track
+
+    music = tmp_path / "music"
+    inner = music / "_original" / "set"
+    store = LibraryStore(tmp_path / "lib.db")
+    sources.record_folder(store, music)
+    sources.record_folder(store, inner)        # also scanned by its own name: read
+    store.upsert_track(Track(id=None, rel_path=str(inner / "a.wav"), title="a"))
+    store.upsert_track(Track(id=None, rel_path=str(music / "_original" / "b.wav"), title="b"))
+    assert [t.title for t in sources.tracks_in_skipped_original(store)] == ["b"]
+    store.close()
+
+
+def test_yes_with_the_track_on_a_deck_unties_it(qapp, tmp_path, monkeypatch):
+    """The deck keeps playing a removed track but no longer writes to its row: a later cue
+    edit must not fail with a foreign key error."""
+    from types import SimpleNamespace
+    from PySide6.QtWidgets import QMessageBox
+    from moum_deck.library.models import Track
+    from moum_deck.ui.main_window import MainWindow
+
+    root = tmp_path / "music"
+    _wav(root / "song.wav")
+    w = MainWindow()
+    try:
+        store = w.library.stores["local"][0]
+        tid = store.upsert_track(Track(id=None, rel_path=str(root / "_original" / "song.wav"), title="old copy"))
+        track = next(t for t in store.all_tracks() if t.id == tid)
+        deck = w.audio_engine.mixer.decks["1"]
+        deck._resolved_track = SimpleNamespace(store_key="local", track=track)
+        w._loaded_tracks["1"] = deck._resolved_track
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+        _scan(qapp, w, root)
+        assert all(t.id != tid for t in store.all_tracks())
+        assert deck._resolved_track is None and "1" not in w._loaded_tracks
+    finally:
+        _close(w)
+
+
+def test_not_asked_while_a_deck_is_playing(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from moum_deck.library.models import Track
+    from moum_deck.ui.main_window import MainWindow
+
+    root = tmp_path / "music"
+    _wav(root / "song.wav")
+    asked = []
+    w = MainWindow()
+    try:
+        store = w.library.stores["local"][0]
+        store.upsert_track(Track(id=None, rel_path=str(root / "_original" / "song.wav"), title="old copy"))
+        monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or QMessageBox.No)
+        deck = w.audio_engine.mixer.decks["1"]
+        monkeypatch.setattr(type(deck), "playing", property(lambda self: True, lambda self, v: None))
+        _scan(qapp, w, root)
+        assert asked == [] and not w.settings.original_cleanup_asked     # asked another time
+        monkeypatch.setattr(type(deck), "playing", property(lambda self: False, lambda self, v: None))
+        _scan(qapp, w, root)
+        assert len(asked) == 1
+        assert "_original" in asked[0][2]          # the message names the folder
+    finally:
+        _close(w)
