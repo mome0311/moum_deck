@@ -562,6 +562,11 @@ class LibraryStore:
         # overlapping cursor operations on the shared connection can raise or corrupt
         # results (e.g. two decks loaded back to back before the first finishes).
         self._lock = threading.Lock()
+        # threads inside a write of the shared connection (waiting for _lock, or for SQLite's
+        # write lock): a background writer on a side connection (player_changes) lets go of the
+        # write lock between its batches only while this is above 0
+        self._writers = 0
+        self._writers_lock = threading.Lock()
         # In-memory copy of the `tracks` table for the UI (see all_tracks()). The Track objects
         # are shared with whoever asked, and patched in place by update_track_fields; the list
         # is rebuilt (or appended to) when rows are added / removed.
@@ -630,9 +635,23 @@ class LibraryStore:
             self.all_tracks()
         return self.tracks_generation
 
+    @property
+    def writers_waiting(self) -> int:
+        return self._writers
+
+    @contextmanager
+    def _writing(self):
+        with self._writers_lock:
+            self._writers += 1
+        try:
+            yield
+        finally:
+            with self._writers_lock:
+                self._writers -= 1
+
     @contextmanager
     def _cursor(self):
-        with self._lock:
+        with self._writing(), self._lock:
             cur = self._conn.cursor()
             try:
                 yield cur
@@ -760,7 +779,7 @@ class LibraryStore:
         """One write transaction taken up front (BEGIN IMMEDIATE): another process cannot slip
         a write in between our read and our write. Yields the cursor; commits at the end,
         rolls back on an exception. Holds the connection lock throughout."""
-        with self._lock:
+        with self._writing(), self._lock:
             if self._conn.in_transaction:
                 self._conn.commit()
             cur = self._conn.cursor()

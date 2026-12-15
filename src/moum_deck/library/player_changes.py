@@ -44,10 +44,12 @@ BATCH_SECONDS = 0.1          # one transaction stops after this much work (the r
 # between batches the write lock is let go this long, so a write of moum deck's own (it waits in
 # SQLite's busy handler, which retries every few to 100 ms) gets its turn in a big hand-over
 BATCH_PAUSE = 0.15
+BUSY_SLICE = 0.25           # one wait for the write lock; apply_all repeats it up to the store's busy timeout
 KEEP_MISSING_TRACK_DAYS = 30
 KEEP_UNKNOWN_KIND_DAYS = 90
 MAX_VALUE_BYTES = 1_000_000
 MAX_PLAYLIST_TRACKS = 10_000
+PREPARE_MIN_TRACKS = 200      # playlists this long have their tracks looked up before the write lock
 FUTURE_SLACK = timedelta(days=1)
 KNOWN_KINDS = ("rating", "played", "playlist", "playlist_delete")
 _RATING = re.compile(r"^[0-5]$")
@@ -96,6 +98,26 @@ class PathIndex:
 
     def __init__(self):
         self._folded: dict[str, int] | None = None
+        self._playlist_ids: dict[int, list[int]] = {}      # row id -> track ids, found before the write lock
+
+    def prepare_playlists(self, conn, rows) -> None:
+        """Look up the tracks of the playlist rows that are big enough to matter (a fraction of
+        a second under the write lock); the rows that are not valid are left for _apply_row to
+        reject. The ids are checked again against `tracks` when they are inserted."""
+        self._playlist_ids.clear()
+        for row in rows:
+            if row[1] != "playlist":
+                continue
+            try:
+                tracks = json.loads(row[3]).get("tracks")
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if isinstance(tracks, list) and len(tracks) >= PREPARE_MIN_TRACKS and all(isinstance(t, str) for t in tracks) \
+                    and len(tracks) <= MAX_PLAYLIST_TRACKS:
+                self._playlist_ids[row[0]] = self.lookup_many(conn, tracks)
+
+    def take_playlist_ids(self, row_id: int):
+        return self._playlist_ids.pop(row_id, None)
 
     def lookup(self, conn, rel_path: str) -> int | None:
         if not rel_path:
@@ -189,14 +211,17 @@ def apply_batch(store: LibraryStore, after_id: int = 0, now: datetime | None = N
         # connection's data_version, and then our commit is not absorbed (the poll reloads).
         side_version = _data_version(conn)
         clean = store.data_version_unchanged()
+        # the rows are read, and a playlist's tracks looked up, before the write lock is taken: a
+        # playlist of thousands of tracks then holds the lock for its inserts only
+        rows = cur.execute(
+            "SELECT id, kind, rel_path, value, requested_at FROM player_changes "
+            "WHERE id > ? ORDER BY id LIMIT ?", (after_id, limit)).fetchall()
+        paths.prepare_playlists(cur, rows)
         cur.execute("BEGIN IMMEDIATE")
         changes_before = conn.total_changes
         try:
             clean = clean and side_version is not None and _data_version(conn) == side_version
             started = time.monotonic()
-            rows = cur.execute(
-                "SELECT id, kind, rel_path, value, requested_at FROM player_changes "
-                "WHERE id > ? ORDER BY id LIMIT ?", (after_id, limit)).fetchall()
             result.full = len(rows) >= limit
             done: list[int] = []
             for n, row in enumerate(rows):
@@ -264,19 +289,34 @@ def apply_all(store: LibraryStore, now: datetime | None = None, limit: int = BAT
         return total
     after = 0
     conn = store.open_side_connection()
+    # the wait for moum player's write is made in slices: a stop is heard within one slice
+    conn.execute(f"PRAGMA busy_timeout = {int(BUSY_SLICE * 1000)}")
     paths = PathIndex()
     try:
+        waited = time.monotonic()
         while True:
-            part = apply_batch(store, after, now=now, limit=limit, conn=conn, paths=paths)
+            try:
+                part = apply_batch(store, after, now=now, limit=limit, conn=conn, paths=paths)
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) and "busy" not in str(exc):
+                    raise
+                if should_stop and should_stop():
+                    break
+                if time.monotonic() - waited >= _db.BUSY_TIMEOUT_MS / 1000:
+                    raise                     # as long as one plain wait: the caller tries again later
+                continue
+            waited = time.monotonic()
             total.merge(part)
             if not part.full or part.last_id <= after or (should_stop and should_stop()):
                 break
             after = part.last_id
-            end = time.monotonic() + pause          # let go of the write lock for a moment
-            while time.monotonic() < end:
+            # let go of the write lock for a moment - only while a write of moum deck's own is
+            # waiting for it, and only until that write is through
+            end = time.monotonic() + pause
+            while time.monotonic() < end and getattr(store, "writers_waiting", 1) > 0:
                 if should_stop and should_stop():
                     break
-                time.sleep(min(0.03, max(0.0, end - time.monotonic())))
+                time.sleep(min(0.01, max(0.0, end - time.monotonic())))
             if should_stop and should_stop():
                 break
     finally:
@@ -351,7 +391,8 @@ def _apply_row(store: LibraryStore, cur, row, now: datetime, result: BatchResult
         raise _Invalid(f"more than {MAX_PLAYLIST_TRACKS} tracks")
     ids: list[int] = []
     seen: set[int] = set()
-    for tid in paths.lookup_many(cur, tracks):
+    prepared = paths.take_playlist_ids(_row_id)
+    for tid in (prepared if prepared is not None else paths.lookup_many(cur, tracks)):
         if tid is not None and tid not in seen:       # a track the deck lacks is left out
             seen.add(tid)
             ids.append(tid)
@@ -369,8 +410,13 @@ def _apply_row(store: LibraryStore, cur, row, now: datetime, result: BatchResult
         playlist_id = found[0]
         cur.execute("UPDATE playlists SET name = ? WHERE id = ?", (name.strip(), playlist_id))
     cur.execute("DELETE FROM playlist_tracks WHERE playlist_id = ?", (playlist_id,))
-    cur.executemany("INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)",
-                    [(playlist_id, tid, i) for i, tid in enumerate(ids)])
+    if prepared is not None:        # looked up before the write lock: a track deleted since is left out
+        cur.executemany("INSERT INTO playlist_tracks (playlist_id, track_id, position) "
+                        "SELECT ?, id, ? FROM tracks WHERE id = ?",
+                        [(playlist_id, i, tid) for i, tid in enumerate(ids)])
+    else:
+        cur.executemany("INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)",
+                        [(playlist_id, tid, i) for i, tid in enumerate(ids)])
     if store.has_playlist_updated_at:
         cur.execute("UPDATE playlists SET updated_at = ? WHERE id = ?", (stamp, playlist_id))
     result.playlists_changed = True

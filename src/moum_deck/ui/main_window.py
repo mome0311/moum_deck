@@ -2267,6 +2267,8 @@ class MainWindow(QMainWindow):
 
     def _on_job_finished(self, kind: str, result):
         self._job_refresh_timer.stop()
+        if self.library.stores["local"][0].closed:
+            return                          # the window is closing: nothing left to refresh
         self._job_kind = None
         scan_folder, scan_source = self._job_scan_folder, self._job_source_id
         self._job_source_id = None
@@ -3621,7 +3623,7 @@ class MainWindow(QMainWindow):
         self._job_cancel.set()
         self._player_changes_stop.set()
         if self._player_changes_thread is not None:
-            self._player_changes_thread.join(timeout=6)   # its batch ends within the busy wait
+            self._player_changes_thread.join(timeout=2)   # it hears the stop within one busy-wait slice
         try:
             self._persist_controller_edits(force=True)     # a grid edit still settling is not lost
         except Exception:  # noqa: BLE001 - closing must go on

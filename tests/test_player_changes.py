@@ -660,3 +660,91 @@ def test_deleting_a_player_playlist_says_it_comes_back(qtbot, monkeypatch, playe
         assert rest and rest[-1] == QMessageBox.No          # the safe answer is the default
     else:
         assert "moum player" not in text
+
+
+# ---- D-4 follow-ups 2 -----------------------------------------------------------------------------
+def test_a_pass_rests_between_batches_only_while_a_write_is_waiting(lib, monkeypatch):
+    store, db, music = lib
+    _many_ratings(store, db, music, 400)
+    started = time.monotonic()
+    r = pc.apply_all(store, now=NOW, limit=50, refresh_cache=False, pause=0.2)
+    alone = time.monotonic() - started
+    assert r.applied == 400
+    assert alone < 0.2 * 4, alone              # 8 batches: no 0.2 s rest after each of them
+    _many_ratings(store, db, music, 0)
+    c = sqlite3.connect(db)
+    c.executemany("INSERT INTO player_changes (kind, rel_path, value, requested_at, source) VALUES ('rating', ?, '2', ?, 'player')",
+                  [(str(music / f"m{i}.flac"), STAMP) for i in range(150)])
+    c.commit()
+    c.close()
+    monkeypatch.setattr(type(store), "writers_waiting", property(lambda self: 1))   # a writer is always waiting
+    started = time.monotonic()
+    r = pc.apply_all(store, now=NOW, limit=50, refresh_cache=False, pause=0.2)
+    assert r.applied == 150 and time.monotonic() - started >= 0.2 * 2
+
+
+def test_the_store_counts_the_writes_in_flight(lib):
+    store, _, _ = lib
+    assert store.writers_waiting == 0
+    with store._cursor():
+        assert store.writers_waiting == 1
+    with store.immediate_transaction():
+        assert store.writers_waiting == 1
+    assert store.writers_waiting == 0
+
+
+def test_a_big_playlist_is_looked_up_before_the_write_lock(lib, monkeypatch):
+    store, db, music = lib
+    names = [str(music / f"{n}.flac") for n in "abc"] * 100 + [str(music / "gone.flac")]
+    seen = []
+    real = pc.PathIndex.lookup_many
+
+    def spy(self, conn, rel_paths):
+        seen.append(conn.connection.in_transaction)
+        return real(self, conn, rel_paths)
+    monkeypatch.setattr(pc.PathIndex, "lookup_many", spy)
+    _add(db, "playlist", None, json.dumps({"key": "BIG", "name": "Big", "tracks": names}))
+    r = pc.apply_all(store, now=NOW)
+    assert r.applied == 1 and seen == [False]               # looked up outside the write transaction
+    c = sqlite3.connect(db)
+    ids = [x[0] for x in c.execute("SELECT track_id FROM playlist_tracks ORDER BY position")]
+    c.close()
+    assert ids == [_id(store, music, n) for n in "abc"]     # the track the deck lacks is left out
+
+
+def test_a_pass_hears_a_stop_while_moum_player_holds_the_write_lock(lib):
+    import threading
+    store, db, music = lib
+    _add(db, "rating", str(music / "a.flac"), "4")
+    player = sqlite3.connect(db, timeout=5.0, isolation_level=None)
+    player.execute("BEGIN IMMEDIATE")
+    stop = threading.Event()
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", pc.apply_all(store, now=NOW, should_stop=stop.is_set,
+                                                                         refresh_cache=False)))
+    t.start()
+    try:
+        time.sleep(0.4)
+        stop.set()
+        started = time.monotonic()
+        t.join(3)
+        assert not t.is_alive() and time.monotonic() - started < 1.0   # not after the whole 5 s busy wait
+    finally:
+        player.execute("ROLLBACK")
+        player.close()
+        t.join(10)
+    assert out["r"].applied == 0 and _left(db)             # nothing applied, the row is still there
+
+
+def test_a_job_that_ends_after_the_store_closed_changes_nothing(qapp):
+    from moum_deck.ui.main_window import MainWindow
+
+    w = MainWindow()
+    try:
+        w.library.stores["local"][0].close()
+        w._job_kind = "scan"
+        w._player_changes_due = False
+        w._on_job_finished("scan", None)        # the window is closing: returns at the top
+        assert w._job_kind == "scan" and not w._player_changes_due
+    finally:
+        _close(w)
