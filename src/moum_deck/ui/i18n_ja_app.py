@@ -441,4 +441,9 @@ JA_LIBRARY = {
     "Import rekordbox XML...": "rekordbox XML を読み込み...",
     "Select rekordbox.xml": "rekordbox.xml を選択",
     "Import rekordbox library…": "rekordbox ライブラリを読み込み…",
+    "Traktor import finished: {n} tracks": "Traktor の読み込みが完了しました: {n}曲",
+    "Traktor collection (imported earlier)": "Traktor コレクション (以前に読み込み済み)",
+    "Import Traktor collection (NML)...": "Traktor コレクション (NML) を読み込み...",
+    "Select collection.nml": "collection.nml を選択",
+    "Import Traktor collection…": "Traktor コレクションを読み込み…",
 }

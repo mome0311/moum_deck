@@ -23,13 +23,14 @@ from .db import LibraryStore
 KIND_FOLDER = "folder"
 KIND_ITUNES = "itunes"
 KIND_REKORDBOX = "rekordbox"   # a rekordbox.xml export (library/rekordbox_import.py)
+KIND_TRAKTOR = "traktor"       # a Traktor collection.nml (library/traktor_import.py)
 _META_DERIVED = "sources_derived"
 
 
 @dataclass
 class LibrarySource:
     id: int
-    kind: str                 # KIND_FOLDER | KIND_ITUNES | KIND_REKORDBOX
+    kind: str                 # KIND_FOLDER | KIND_ITUNES | KIND_REKORDBOX | KIND_TRAKTOR
     path: str                 # folder, or the XML file ("" for an import whose file is unknown)
     last_scanned: str         # ISO time of the last completed scan / import, "" = unknown
     track_count: int = 0
@@ -114,6 +115,10 @@ def record_itunes(store: LibraryStore, xml_path) -> int:
 
 def record_rekordbox(store: LibraryStore, xml_path) -> int:
     return store.upsert_source(KIND_REKORDBOX, str(xml_path) if xml_path else "")
+
+
+def record_traktor(store: LibraryStore, nml_path) -> int:
+    return store.upsert_source(KIND_TRAKTOR, str(nml_path) if nml_path else "")
 
 
 def finish_source(store: LibraryStore, source_id: int):

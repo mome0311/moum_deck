@@ -83,6 +83,7 @@ class RbLibrary:
     playlists: list[RbPlaylist] = field(default_factory=list)
     missing_files: list[str] = field(default_factory=list)   # Location paths not found here
     unsupported: int = 0          # entries we cannot play (video, streaming, other formats)
+    smart_playlists: int = 0      # Traktor smart lists (left out: their rules are Traktor's)
 
 
 # ---- small value parsers ------------------------------------------------------------------

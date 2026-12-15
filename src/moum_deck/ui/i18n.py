@@ -96,7 +96,7 @@ _SHORT_MESSAGES = frozenset({
     "Recording saved", "Audio: {path}", "Video: {path}", "Show in Explorer", "Show in Finder",
     "this computer", "the USB drive",   # inserted into a translated sentence
     "{n} beat grids", "hot cues for {n} tracks", "{n} playlists",   # parts of the rekordbox import line
-    "rekordbox library (imported earlier)",
+    "rekordbox library (imported earlier)", "Traktor collection (imported earlier)",
 })
 
 

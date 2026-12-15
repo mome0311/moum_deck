@@ -140,17 +140,23 @@ class RekordboxImportResult:
     playlists: int = 0
     missing: int = 0              # tracks whose file is not on this computer
     unsupported: int = 0
+    smart_playlists: int = 0      # Traktor smart lists left out
+    app: str = "rekordbox"        # "rekordbox" | "traktor": for the status line
 
 
 REKORDBOX_PLAYLISTS_META = "rekordbox_playlists:"   # + the xml path -> {playlist name: id}
+TRAKTOR_PLAYLISTS_META = "traktor_playlists:"       # + the nml path -> {playlist name: id}
 
 
 def import_rekordbox_library(store: LibraryStore, library, xml_path: str = "",
                              progress: ProgressCb | None = None,
                              should_cancel: Callable[[], bool] | None = None,
                              yield_sec: float = 0.0, source_id: int | None = None,
-                             read_tags: Callable[[Path], Track] | None = None) -> RekordboxImportResult:
-    """Upsert a parsed rekordbox library (rekordbox_import.parse_rekordbox_xml) into `store`.
+                             read_tags: Callable[[Path], Track] | None = None,
+                             playlists_meta: str = REKORDBOX_PLAYLISTS_META) -> RekordboxImportResult:
+    """Upsert a parsed rekordbox library (rekordbox_import.parse_rekordbox_xml) - or a
+    Traktor one (traktor_import.parse_traktor_nml, same shape, `playlists_meta` =
+    TRAKTOR_PLAYLISTS_META) - into `store`.
 
     What is already moum deck's own work stays: a beat grid edited here, hot cues set here
     and a loop saved here are kept; a rating given here is kept. Otherwise rekordbox's value
@@ -163,7 +169,9 @@ def import_rekordbox_library(store: LibraryStore, library, xml_path: str = "",
     from .models import BeatGridRecord, CuePointRecord, LoopRecord
     if read_tags is None:
         from .tags import read_tags
-    result = RekordboxImportResult(missing=len(library.missing_files), unsupported=library.unsupported)
+    result = RekordboxImportResult(missing=len(library.missing_files), unsupported=library.unsupported,
+                                   smart_playlists=getattr(library, "smart_playlists", 0),
+                                   app="traktor" if playlists_meta == TRAKTOR_PLAYLISTS_META else "rekordbox")
     fresh_store = store.is_empty()      # nothing to re-read later: the tags are the import's
     tracks = library.tracks
     total = len(tracks)
@@ -242,7 +250,7 @@ def import_rekordbox_library(store: LibraryStore, library, xml_path: str = "",
             time.sleep(yield_sec)
 
     if not result.cancelled:
-        meta_key = REKORDBOX_PLAYLISTS_META + str(xml_path)
+        meta_key = playlists_meta + str(xml_path)
         try:
             known = json.loads(store.get_meta(meta_key, "{}") or "{}")
         except ValueError:

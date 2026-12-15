@@ -278,6 +278,7 @@ class SettingsPage(QWidget):
     scan_folder_requested = Signal()
     itunes_import_requested = Signal()
     rekordbox_import_requested = Signal()
+    traktor_import_requested = Signal()
     theme_chosen = Signal(str)            # "light" | "dark": applied live by the window
     language_chosen = Signal(str)         # "en" | "ja": applied live by the window
     source_rescan_requested = Signal(int)  # library source id
@@ -696,7 +697,11 @@ class SettingsPage(QWidget):
         self.rekordbox_button.clicked.connect(self.rekordbox_import_requested)
         self.itunes_button.setEnabled(not busy)
         self.rekordbox_button.setEnabled(not busy)
-        tl.addLayout(hbox(self.add_folder_button, self.itunes_button, self.rekordbox_button, None, spacing=8))
+        self.traktor_button = Pill(tr("Import Traktor collection…"), height=38, px=14, variant="secondary", pad=18)
+        self.traktor_button.clicked.connect(self.traktor_import_requested)
+        self.traktor_button.setEnabled(not busy)
+        tl.addLayout(hbox(self.add_folder_button, self.itunes_button, self.rekordbox_button, self.traktor_button,
+                          None, spacing=8))
         lay.addWidget(tile)
         lay.addStretch(1)
 
@@ -722,10 +727,12 @@ class SettingsPage(QWidget):
         rl.setContentsMargins(18, 12, 14, 12)
         rl.setSpacing(12)
         is_folder = src.kind == "folder"
-        chip_text = (tr("Folder") if is_folder else "rekordbox" if src.kind == "rekordbox" else tr("iTunes / Music"))
+        chip_text = (tr("Folder") if is_folder else "rekordbox" if src.kind == "rekordbox"
+                     else "Traktor" if src.kind == "traktor" else tr("iTunes / Music"))
         chip = Pill(chip_text, height=22, px=11, variant="secondary", pad=10)
         chip.setCursor(Qt.ArrowCursor)
         path_text = src.path or (tr("rekordbox library (imported earlier)") if src.kind == "rekordbox"
+                                 else tr("Traktor collection (imported earlier)") if src.kind == "traktor"
                                  else tr("iTunes / Music library (imported earlier)"))
         path = _ElidedLabel(path_text, 14, 700)
         running = job is not None and job.get("source_id") == src.id

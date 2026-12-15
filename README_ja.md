@@ -29,7 +29,7 @@ moum deck は、手持ちの曲ライブラリをDJコントローラー（ま�
 - **ミキサー**：3バンドEQ、フィルター、ゲイン、チャンネルフェーダー、クロスフェーダー、マスターノブ＋リミッター、ヘッドホンキュー、
   レベルメーター、**Mixer FX**（Echo / Reverb / Flanger / Crush）。
 - **3バンド波形**：低域・中域・高域を色分け表示。1〜128拍までズームでき、1〜2拍まで寄せるとキックの形まで見えます。
-- **ライブラリ**：フォルダのスキャン、iTunes / ミュージックの `Library.xml` 取り込み、rekordbox の `rekordbox.xml` 取り込み、USBメモリの自動認識、プレイリスト、再生履歴、
+- **ライブラリ**：フォルダのスキャン、iTunes / ミュージックの `Library.xml` 取り込み、rekordbox の `rekordbox.xml` と Traktor の `collection.nml` 取り込み、USBメモリの自動認識、プレイリスト、再生履歴、
   ADDED（追加日）列、ソース管理（Settings › Library）、検索、BPM・キーの一括解析。
 - **セットリスト画像の書き出し**（SNS投稿用）、**録音**（マスター出力をWAVへ）、**ダークモード**、**日本語の説明表示**、
   **初回セットアップガイド**、**自動アップデート**（GitHub Releases）。
@@ -146,6 +146,9 @@ Skip setup / Finish で完了として記録され、以後は自動では開き
   タグ・BPM・キー・レーティング・ビートグリッド・ホットキュー A〜H（色と名前）・保存ループ・プレイリストを引き継ぎます。
   プレイリストのフォルダは「フォルダ名 / プレイリスト名」という名前になります。メモリーキューと、途中でテンポが変わる曲の2つ目以降のテンポはまだ引き継げません。
   moum deck で付けたキュー・直したグリッド・レーティングは上書きしません。このPCにファイルがない曲は飛ばし、件数を表示します。
+- **File › Import Traktor collection (NML)…** で Traktor の `collection.nml`（「書類 / Native Instruments / Traktor 〈版〉」フォルダ内）を読み込めます。
+  rekordbox と同じ決まりで、タグ・BPM・キー・レーティング・ビートグリッド（最初のグリッドマーカー）・ホットキュー 1〜8・保存ループ・プレイリストを引き継ぎます。
+  Traktor はキューの色を保存しないので、パッドの色になります。スマートリストと Traktor 自身の _LOOPS / _RECORDINGS は読み込みません。
 - 同じフォルダの再スキャンでは、前回から変わっていないファイルは再読み込みを省略するので、2回目以降は速くなります。
 - スキャンと取り込みはバックグラウンドで行われ、ライブラリの見出しの下に進捗（件数・曲名・CANCEL）が出ます。
 - 取り込み元は **Settings › Library** に一覧が出ます（フォルダ、iTunes/Music、USBドライブ）。Rescan / Re-import / Remove ができます。
@@ -165,7 +168,7 @@ Skip setup / Finish で完了として記録され、以後は自動では開き
 
 | メニュー | 項目 |
 |---|---|
-| File | Scan folder… / Import iTunes/Music… / Import rekordbox XML… / Analyze all (unanalysed) / Export library as CSV… / Export setlist image… / Export play history image… / Start / stop recording / Exit |
+| File | Scan folder… / Import iTunes/Music… / Import rekordbox XML… / Import Traktor collection (NML)… / Analyze all (unanalysed) / Export library as CSV… / Export setlist image… / Export play history image… / Start / stop recording / Exit |
 | Edit | Controller Setup… / Key Config… / Settings… |
 | Workspace | 2 Decks / 4 Decks / Columns layout (1a) / Rows layout (1b) / Waveform zoom in・out / Library view / Dark mode / Language |
 | Help | Setup guide… / Check for updates… / About moum deck / macOS permissions… |
@@ -341,7 +344,7 @@ Controller Setup の「+LIST」（S2 MK3 図では FLUX ボタン）に別のボ
 | ページ | 内容 |
 |---|---|
 | Audio & controllers | Master output / Audio buffer・Sample rate / Controllers and decks（担当デッキ A·B / C·D、Identify＝その機材のLEDを2秒点滅、Calibrate…）/ Devices（Use / Ignore）/ Deck layout / macOS permissions / Recording |
-| Library | 取り込み元の一覧（フォルダ・iTunes/Music・rekordbox・USB）。+ Add folder… / Import iTunes / Music library… / Import rekordbox library… / Rescan / Re-import / Remove |
+| Library | 取り込み元の一覧（フォルダ・iTunes/Music・rekordbox・Traktor・USB）。+ Add folder… / Import iTunes / Music library… / Import rekordbox library… / Import Traktor collection… / Rescan / Re-import / Remove |
 | Analysis | 解析についての説明（曲は初回ロード時にバックグラウンドで解析される） |
 | Appearance | Theme（Light / Dark）/ Language / Size / Updates / Pad colours |
 

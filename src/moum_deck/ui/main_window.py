@@ -774,6 +774,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(tr("Scan folder..."), self._prompt_scan_folder)
         file_menu.addAction(tr("Import iTunes/Music..."), self._prompt_itunes_import)
         file_menu.addAction(tr("Import rekordbox XML..."), self._prompt_rekordbox_import)
+        file_menu.addAction(tr("Import Traktor collection (NML)..."), self._prompt_traktor_import)
         file_menu.addAction(tr("Analyze all (unanalysed)"), self._on_analyze_all)
         file_menu.addSeparator()
         file_menu.addAction(tr("Export library as CSV..."), self._export_library_csv)
@@ -885,6 +886,11 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, tr("Select rekordbox.xml"), filter="XML (*.xml)")
         if path:
             self._on_rekordbox_import(path)
+
+    def _prompt_traktor_import(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("Select collection.nml"), filter="Traktor (*.nml)")
+        if path:
+            self._on_traktor_import(path)
 
     def _export_library_csv(self):
         from ..library.export import export_tracks_csv
@@ -2479,9 +2485,13 @@ class MainWindow(QMainWindow):
     def _on_itunes_import(self, xml_path: str):
         from ..library.itunes_import import parse_itunes_library
         from ..library.rekordbox_import import is_rekordbox_xml
+        from ..library.traktor_import import is_traktor_nml
 
         if is_rekordbox_xml(xml_path):     # a rekordbox export picked in the iTunes dialog
             self._on_rekordbox_import(xml_path)
+            return
+        if is_traktor_nml(xml_path):       # a Traktor collection picked there
+            self._on_traktor_import(xml_path)
             return
         store, _ = self.library.stores["local"]
         if not self._begin_job("import", tr("Importing  reading library file...")):
@@ -2498,6 +2508,29 @@ class MainWindow(QMainWindow):
             result = library_jobs.import_itunes_tracks(store, tracks, progress=progress,
                                                        should_cancel=should_cancel, yield_sec=0.002,
                                                        source_id=source_id)
+            if not result.cancelled:
+                library_sources.finish_source(store, source_id)
+            return result
+        self._run_job("import", work)
+
+    def _on_traktor_import(self, nml_path: str):
+        """Traktor collection.nml -> tracks, beat grids, hot cues, loops and playlists, with the
+        same rules as the rekordbox import (a background job)."""
+        from ..library.traktor_import import parse_traktor_nml
+
+        store, _ = self.library.stores["local"]
+        if not self._begin_job("import", tr("Importing  reading library file...")):
+            return
+        source_id = library_sources.record_traktor(store, nml_path)
+        self._own_source_ids.add(source_id)
+        self._job_source_id = source_id
+        self._push_job_state(tr("Importing  reading library file..."), 0, 0)
+
+        def work(progress, should_cancel):
+            lib = parse_traktor_nml(Path(nml_path))   # TraktorLibraryError -> shown as error
+            result = library_jobs.import_rekordbox_library(
+                store, lib, xml_path=str(nml_path), progress=progress, should_cancel=should_cancel,
+                yield_sec=0.002, source_id=source_id, playlists_meta=library_jobs.TRAKTOR_PLAYLISTS_META)
             if not result.cancelled:
                 library_sources.finish_source(store, source_id)
             return result
@@ -2530,7 +2563,8 @@ class MainWindow(QMainWindow):
         """The status line after a rekordbox import (what came over, what did not)."""
         if result.cancelled:
             return tr("Import cancelled: {n} tracks", n=result.imported)
-        bits = [tr("rekordbox import finished: {n} tracks", n=result.imported)]
+        bits = [tr("Traktor import finished: {n} tracks", n=result.imported) if getattr(result, "app", "") == "traktor"
+                else tr("rekordbox import finished: {n} tracks", n=result.imported)]
         if result.grids:
             bits.append(tr("{n} beat grids", n=result.grids))
         if result.cues:
@@ -2586,6 +2620,8 @@ class MainWindow(QMainWindow):
             self._on_scan_folder(library_sources.canonical_folder(src.path), source_id=src.id)
         elif src.kind == library_sources.KIND_REKORDBOX:
             self._on_rekordbox_import(src.path)
+        elif src.kind == library_sources.KIND_TRAKTOR:
+            self._on_traktor_import(src.path)
         else:
             self._on_itunes_import(src.path)
 
@@ -3312,6 +3348,7 @@ class MainWindow(QMainWindow):
             self.settings_page.scan_folder_requested.connect(self._prompt_scan_folder)
             self.settings_page.itunes_import_requested.connect(self._prompt_itunes_import)
             self.settings_page.rekordbox_import_requested.connect(self._prompt_rekordbox_import)
+            self.settings_page.traktor_import_requested.connect(self._prompt_traktor_import)
             # the page was built before it had the snapshot: without this the first visit
             # showed no sources and no track count (until a job started or Settings reopened)
             self.settings_page.refresh_library()
