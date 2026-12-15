@@ -12,6 +12,7 @@ store never contains an absolute, machine-specific path.
 from __future__ import annotations
 
 import logging
+import ntpath
 import os
 import sqlite3
 import sys
@@ -172,6 +173,26 @@ RESCAN_REQUESTS_SQL = """CREATE TABLE IF NOT EXISTS rescan_requests (
     source TEXT DEFAULT 'player'
 )"""
 
+# moum player (D-4) adds a row here for a change it wants moum deck to make while moum deck
+# may be running (a rating, a play, one of its playlists); moum deck applies the rows in id
+# order with its own write paths and deletes them (library/player_changes.py).
+PLAYER_CHANGES_SQL = """CREATE TABLE IF NOT EXISTS player_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    rel_path TEXT,
+    value TEXT,
+    requested_at TEXT NOT NULL,
+    source TEXT DEFAULT 'player'
+)"""
+
+# What this moum deck understands, for another app to check before it uses a feature:
+# ('player_changes', 1) = moum deck applies player_changes rows. Rewritten on every open.
+DECK_CAPABILITIES_SQL = """CREATE TABLE IF NOT EXISTS deck_capabilities (
+    name TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+)"""
+DECK_CAPABILITIES = (("player_changes", 1),)
+
 # Additive indexes (CREATE IF NOT EXISTS: an existing database gets them on its next open).
 # Sorting / search columns of `tracks`, and the foreign-key columns that deleting a track or a
 # playlist has to look up (without them every cascade scans the whole child table).
@@ -187,6 +208,27 @@ CREATE INDEX IF NOT EXISTS idx_history_track ON play_history(track_id);
 CREATE INDEX IF NOT EXISTS idx_loops_track ON loops(track_id);
 CREATE INDEX IF NOT EXISTS idx_source_tracks_track ON source_tracks(track_id);
 """
+
+
+# rel_path from another app: on Windows the same file can be spelt with / or \ and any case
+FOLD_PATHS = os.name == "nt"
+
+
+def fold_path(rel_path: str) -> str:
+    """os.path.normcase as on Windows (the comparison find_track_for_rel_path falls back to)."""
+    return ntpath.normcase(rel_path or "")
+
+
+def track_id_for_rel_path(conn, rel_path: str) -> int | None:
+    """tracks.id for `rel_path` as find_track_for_rel_path matches it, read through `conn`
+    (a connection or a cursor already holding the store's lock)."""
+    if not rel_path:
+        return None
+    row = conn.execute("SELECT id FROM tracks WHERE rel_path = ?", (rel_path,)).fetchone()
+    if row is None and FOLD_PATHS:
+        row = conn.execute("SELECT id FROM tracks WHERE moum_fold_path(rel_path) = ? ORDER BY id LIMIT 1",
+                           (fold_path(rel_path),)).fetchone()
+    return row[0] if row is not None else None
 
 
 def _now() -> str:
@@ -353,6 +395,7 @@ class LibraryStore:
         wait_ms = BUSY_TIMEOUT_MS if open_timeout_ms is None else max(0, int(open_timeout_ms))
         self._conn = sqlite3.connect(":memory:" if self.in_memory else str(self.db_path),
                                      check_same_thread=False, timeout=wait_ms / 1000)
+        self._conn.create_function("moum_fold_path", 1, fold_path, deterministic=True)
         try:
             self._init_schema()
             # after the schema step: a locked / damaged file has failed by now exactly as
@@ -435,6 +478,27 @@ class LibraryStore:
                 return False
             raise
 
+    def _ensure_optional_statement(self, sql: str) -> bool:
+        """An additive index / statement the code can live without: False when a read-only
+        file cannot take it (see _ensure_optional_column)."""
+        try:
+            self._conn.execute(sql)
+            return True
+        except sqlite3.OperationalError as exc:
+            if "readonly" in str(exc).lower() or "read-only" in str(exc).lower():
+                logger.warning("cannot change %s (%s); working without it", self.db_path.name, exc)
+                return False
+            raise
+
+    def _write_capabilities(self):
+        """deck_capabilities: what this moum deck understands (moum player checks it before it
+        writes player_changes). A read-only file opens without it."""
+        if not self._ensure_optional_table("deck_capabilities", DECK_CAPABILITIES_SQL):
+            return
+        for name, version in DECK_CAPABILITIES:
+            self._ensure_optional_statement(
+                f"INSERT OR REPLACE INTO deck_capabilities (name, version) VALUES ('{name}', {int(version)})")
+
     def _init_schema(self):
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
@@ -473,7 +537,21 @@ class LibraryStore:
         # additive (moum player interop, R2): files whose tags another app rewrote; moum deck
         # re-reads just those (scanner.apply_rescan_requests) and deletes the rows
         self.has_rescan_requests = self._ensure_optional_table("rescan_requests", RESCAN_REQUESTS_SQL)
+        # additive (moum player interop, D-4): changes moum player hands over while moum deck runs,
+        # and which of moum player's playlists a row is (origin / origin_key; one row per key)
+        self.has_player_changes = self._ensure_optional_table("player_changes", PLAYER_CHANGES_SQL)
+        self.has_playlist_origin = all([
+            self._ensure_optional_column("playlists", "origin", "TEXT DEFAULT 'deck'"),
+            self._ensure_optional_column("playlists", "origin_key", "TEXT")])
+        if self.has_playlist_origin:
+            self._ensure_optional_statement(
+                "CREATE UNIQUE INDEX IF NOT EXISTS playlists_player_key ON playlists(origin_key) "
+                "WHERE origin = 'player'")
         self._conn.executescript(INDEXES)
+        # D-4: a player play is looked up by (track, time) before it is added (no doubles)
+        self._ensure_optional_statement(
+            "CREATE INDEX IF NOT EXISTS idx_history_track_played ON play_history(track_id, played_at)")
+        self._write_capabilities()
         if not self.newer_schema and self._conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._conn.commit()
@@ -676,6 +754,42 @@ class LibraryStore:
     def get_track_by_path(self, rel_path: str) -> Track | None:
         rows = self._query("SELECT * FROM tracks WHERE rel_path = ?", (rel_path,))
         return self._row_to_track(rows[0]) if rows else None
+
+    @contextmanager
+    def immediate_transaction(self):
+        """One write transaction taken up front (BEGIN IMMEDIATE): another process cannot slip
+        a write in between our read and our write. Yields the cursor; commits at the end,
+        rolls back on an exception. Holds the connection lock throughout."""
+        with self._lock:
+            if self._conn.in_transaction:
+                self._conn.commit()
+            cur = self._conn.cursor()
+            try:
+                cur.execute("BEGIN IMMEDIATE")
+                yield cur
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
+            finally:
+                cur.close()
+
+    def refresh_cached_track(self, cur, track_id: int):
+        """Inside immediate_transaction: bring the shared in-memory Track up to date with its
+        row after a direct UPDATE (as update_track_fields does)."""
+        cached = self._tracks_by_id.get(track_id) if self._tracks_cache is not None else None
+        if cached is not None:
+            row = cur.execute("SELECT * FROM tracks WHERE id = ?", (track_id,)).fetchone()
+            if row is not None:
+                self._patch_track(cached, row)
+
+    def find_track_for_rel_path(self, rel_path: str) -> Track | None:
+        """The track another app (moum player) means by `rel_path`: the same string as
+        tracks.rel_path, else - on Windows only - the same path ignoring `\\` vs `/` and
+        case (os.path.normcase). Used for rescan_requests and player_changes alike."""
+        with self._lock:
+            track_id = track_id_for_rel_path(self._conn, rel_path)
+        return self.get_track(track_id) if track_id is not None else None
 
     def delete_track(self, track_id: int):
         with self._cursor() as cur:
@@ -890,13 +1004,13 @@ class LibraryStore:
 
     def get_playlist(self, playlist_id: int) -> PlaylistInfo | None:
         """One playlist (name + track ids in playlist order), or None if it does not exist."""
-        rows = self._query("SELECT id, name, created_at FROM playlists WHERE id = ?", (playlist_id,))
+        rows = self._query(f"SELECT id, name, created_at{self._origin_col} FROM playlists WHERE id = ?", (playlist_id,))
         if not rows:
             return None
         track_rows = self._query(
             "SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position", (playlist_id,))
         return PlaylistInfo(id=rows[0]["id"], name=rows[0]["name"], created_at=rows[0]["created_at"],
-                            track_ids=[t["track_id"] for t in track_rows])
+                            track_ids=[t["track_id"] for t in track_rows], origin=self._origin_of(rows[0]))
 
     def get_playlist_tracks(self, playlist_id: int) -> list[Track]:
         """The playlist's tracks (full `Track` rows: title/artist/album/bpm/musical_key/
@@ -907,12 +1021,30 @@ class LibraryStore:
         return [self._row_to_track(r) for r in rows]
 
     def list_playlists(self) -> list[PlaylistInfo]:
-        rows = self._query("SELECT id, name, created_at FROM playlists ORDER BY name")
+        rows = self._query(f"SELECT id, name, created_at{self._origin_col} FROM playlists ORDER BY name")
         members: dict[int, list[int]] = {}
         for r in self._query("SELECT playlist_id, track_id FROM playlist_tracks ORDER BY playlist_id, position"):
             members.setdefault(r["playlist_id"], []).append(r["track_id"])
         return [PlaylistInfo(id=r["id"], name=r["name"], created_at=r["created_at"],
-                             track_ids=members.get(r["id"], [])) for r in rows]
+                             track_ids=members.get(r["id"], []), origin=self._origin_of(r)) for r in rows]
+
+    @property
+    def _origin_col(self) -> str:
+        return ", origin" if self.has_playlist_origin else ""
+
+    def _origin_of(self, row) -> str:
+        if not self.has_playlist_origin:
+            return "deck"
+        return "player" if row["origin"] == "player" else "deck"
+
+    def duplicate_playlist(self, playlist_id: int, name: str) -> int | None:
+        """A deck playlist with the same tracks (e.g. to edit a copy of moum player's)."""
+        playlist = self.get_playlist(playlist_id)
+        if playlist is None:
+            return None
+        new_id = self.create_playlist(name)
+        self.set_playlist_tracks(new_id, playlist.track_ids)
+        return new_id
 
     # ---- play history (F-15) -----------------------------------------------------
     HISTORY_SOURCE_DECK = "deck"        # a track loaded onto a deck here (record_play)

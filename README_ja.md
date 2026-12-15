@@ -621,6 +621,15 @@ pytest 経由のテストでは自動で隔離されます。
 ほかのプロセス（moum player など）がこのDBにコミットすると、`PRAGMA data_version` の定期確認（3 秒ごと）で検知し、
 操作の邪魔にならないとき（ドラッグ・メニュー・ダイアログ・スキャン・曲のロード中などではないとき）に一覧・プレイリスト・サイドバーを読み直します。
 
+moum player は、moum deck の起動中でも `player_changes` 表に1行ずつ変更（評価・聴いた履歴・moum player のプレイリスト）を足せます。
+moum deck は起動時・外からの変更に気づいたとき・スキャンや取り込みの後に、id の順に 500 行ずつ反映して、反映した行を消します。
+まだライブラリに無い曲の評価・履歴は 30 日、知らない種類の行は 90 日残して、その間は毎回当て直します。
+moum player から来たプレイリストにはサイドバーで「moum player」と出ます。moum player が次に丸ごと送り直すので、
+moum deck では中身や名前を変えられません（右クリックの「複製して編集」でコピーを作れます）。
+評価は「moum deck が行を反映した方が勝つ」ので、moum deck で評価を変えた直後（数秒）に、それより前に moum player で付けた評価が届くと上書きされます（まれなので、付け直してください）。
+moum deck は DB を開くたびに `deck_capabilities` 表へ `('player_changes', 1)` を書き、moum player はこの行があるときだけ `player_changes` を使います。
+moum deck を古い版に戻すとこの行が残ったままになるので、そのときは moum player 側で従来の経路に戻してください。
+
 ### 7-4. パッケージ化のメモ
 
 Windows のインストーラー（`moum_deck-<版>-Setup.exe`）は GitHub Actions（`.github/workflows/build-windows.yml`）で作ります。

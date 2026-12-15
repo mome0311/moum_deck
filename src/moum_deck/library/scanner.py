@@ -102,8 +102,8 @@ def apply_rescan_requests(store: LibraryStore, store_root: Path | None = None,
         if should_cancel is not None and should_cancel():
             result.cancelled = True
             break
-        path = track_file_path(store_root, rel_path)
-        track = store.get_track_by_path(rel_path)
+        track = store.find_track_for_rel_path(rel_path)
+        path = track_file_path(store_root, track.rel_path if track is not None else rel_path)
         try:
             if track is None:
                 logger.info("re-read request for a path not in the library: %s", path.name)
@@ -114,7 +114,7 @@ def apply_rescan_requests(store: LibraryStore, store_root: Path | None = None,
             else:
                 mtime = path.stat().st_mtime
                 _write_tag_fields(store, track, _read_tags(path, strict=True))
-                store.set_scan_mtime(rel_path, mtime)
+                store.set_scan_mtime(track.rel_path, mtime)
                 result.updated += 1
                 handled.append((rel_path, requested_at))
                 if yield_sec:

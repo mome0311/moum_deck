@@ -9,7 +9,8 @@ If one of these tests fails, a change here breaks (or changes) moum player:
 Points: (1) the USB store's place and schema (moum player builds its USB stores from the PC
 database's CREATE statements), (2) meta.tag_schema, (3) how rel_path is written, (4) what
 cue_points / loops / beatgrid mean, (5) library_sources kind='folder' and path normalisation,
-(R1) the lock file, (R2) rescan_requests, (R4 case A) moum player re-pointing a moved file.
+(R1) the lock file, (R2) rescan_requests, (R4 case A) moum player re-pointing a moved file,
+(D-4) player_changes / deck_capabilities / playlists.origin (tests/test_player_changes.py).
 Every database lives in tmp_path."""
 import os
 import sqlite3
@@ -31,6 +32,7 @@ from moum_deck.library.tags import TAG_SCHEMA_VERSION
 # Every table and its columns, in order. moum player copies the CREATE statements, reads tracks /
 # cue_points / loops / beatgrid / playlists, and writes only what the agreement allows.
 SCHEMA_COLUMNS = {
+    "deck_capabilities": ["name", "version"],
     "beatgrid": ["track_id", "bpm", "first_beat_sec", "analysis_version", "analysed_bpm", "analysed_first_beat_sec"],
     "cue_points": ["id", "track_id", "idx", "position_sec", "color", "name"],
     "library_sources": ["id", "kind", "path", "last_scanned"],
@@ -38,7 +40,8 @@ SCHEMA_COLUMNS = {
     "meta": ["key", "value"],
     "play_history": ["id", "track_id", "played_at", "source"],
     "playlist_tracks": ["playlist_id", "track_id", "position"],
-    "playlists": ["id", "name", "created_at", "updated_at"],
+    "player_changes": ["id", "kind", "rel_path", "value", "requested_at", "source"],
+    "playlists": ["id", "name", "created_at", "updated_at", "origin", "origin_key"],
     "rescan_requests": ["rel_path", "requested_at", "source"],
     "scan_state": ["rel_path", "mtime"],
     "source_tracks": ["source_id", "track_id"],

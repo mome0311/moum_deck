@@ -7,6 +7,13 @@ moum player に関係する行には **「moum player に影響」** と付け�
 ## 次の版（未リリース）
 
 - 初めて起動したとき（設定ファイルがないとき）はダークテーマで始まる。すでにテーマを選んでいる人（今ライトの人も）の設定はそのまま。
+- **moum player に影響**: 起動中の受け渡し（D-4）。`player_changes` 表（id, kind, rel_path, value, requested_at, source）を足した。
+  kind は rating / played / playlist / playlist_delete。moum deck が id の順に反映して消す。不正な行は消し、
+  まだ無い曲の行は 30 日、知らない kind は 90 日残す。
+- **moum player に影響**: `deck_capabilities` 表（name, version）を足した。開くたびに `('player_changes', 1)` を書く。
+- **moum player に影響**: `playlists` に `origin`（既定 'deck'）と `origin_key` を足した。`origin = 'player'` の行は
+  `origin_key` ごとに 1 つ（部分一意索引 `playlists_player_key`）。`play_history(track_id, played_at)` に索引を足した。
+- rel_path の照合を1つにまとめた（`rescan_requests` も同じ）。Windows では `\` と `/`、大文字小文字の違いを無視して探し直す。
 
 ## 2.2.1（2026-12-15）
 

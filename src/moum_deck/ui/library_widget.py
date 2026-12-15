@@ -613,6 +613,7 @@ class LibraryWidget(QWidget):
     new_playlist_requested = Signal(str)           # name
     rename_playlist_requested = Signal(object, str)  # playlist_id, new name
     delete_playlist_requested = Signal(object)       # playlist_id
+    duplicate_playlist_requested = Signal(object)    # playlist_id (a deck copy to edit)
     add_to_playlist_requested = Signal(Track, object)  # track, playlist_id
     tracks_dropped_on_playlist = Signal(list, object)  # [Track] dragged from the list, playlist_id
     deck_dropped_on_playlist = Signal(str, object)     # deck id (its loaded track dragged out), playlist_id
@@ -1075,7 +1076,8 @@ class LibraryWidget(QWidget):
         self._playlists = playlists
         # the same rows as last time (the usual case for the refreshes after a track load or while
         # a job runs): nothing to rebuild
-        stamp = (tuple(sources), tuple((p.id, p.name, len(p.track_ids)) for p in playlists), tuple(history),
+        stamp = (tuple(sources), tuple((p.id, p.name, len(p.track_ids), getattr(p, "origin", "deck"))
+                                       for p in playlists), tuple(history),
                  i18n.language(), theme.INK, theme.PAPER)
         if stamp == self._sidebar_stamp and self._sidebar_rows and self._selected_key in self._sidebar_rows:
             for k, r in self._sidebar_rows.items():
@@ -1105,13 +1107,23 @@ class LibraryWidget(QWidget):
             row(f"source:{i}", text, meta, None)
         self._sidebar_layout.addWidget(_SidebarRow(tr("+ Add folder…"), "", self._on_scan_clicked, muted=True))
         self._sidebar_layout.addWidget(_SidebarRow(tr("+ Import Music app…"), "", self._on_itunes_clicked, muted=True))
-        header(tr("PLAYLISTS"))
-        for p in playlists:
+        def playlist_row(p, player: bool):
             row(f"playlist:{p.id}", p.name, str(len(p.track_ids)), p.id,
-                context=lambda pos, pid=p.id, name=p.name: self._playlist_context(pid, name, pos),
+                context=lambda pos, pid=p.id, name=p.name: self._playlist_context(pid, name, pos, player),
                 on_drop=lambda rows, pid=p.id: self._on_tracks_dropped(rows, pid),
                 on_deck_drop=lambda deck_id, pid=p.id: self.deck_dropped_on_playlist.emit(deck_id, pid))
+
+        header(tr("PLAYLISTS"))
+        from_player = [p for p in playlists if getattr(p, "origin", "deck") == "player"]
+        for p in playlists:
+            if getattr(p, "origin", "deck") != "player":
+                playlist_row(p, False)
         self._sidebar_layout.addWidget(_SidebarRow(tr("+ New playlist"), "", self._on_new_playlist_clicked, muted=True))
+        if from_player:
+            # moum player's playlists: it sends them again whole, so they are not edited here
+            header(tr("FROM MOUM PLAYER"))
+            for p in from_player:
+                playlist_row(p, True)
         if history:
             header(tr("HISTORY"))
             for i, (text, meta) in enumerate(history):
@@ -1346,6 +1358,8 @@ class LibraryWidget(QWidget):
             return
         menu = QMenu(self)
         for p in self._playlists:
+            if getattr(p, "origin", "deck") == "player":
+                continue                      # moum player's playlists are edited there
             action = menu.addAction(p.name)
             action.triggered.connect(lambda _checked=False, pid=p.id: self.add_to_playlist_requested.emit(self._selected_track, pid))
         if self._playlists:
@@ -1364,15 +1378,21 @@ class LibraryWidget(QWidget):
             if match:
                 self.add_to_playlist_requested.emit(self._selected_track, match.id)
 
-    def _playlist_context(self, playlist_id, current_name: str, global_pos):
+    def _playlist_context(self, playlist_id, current_name: str, global_pos, player: bool = False):
         menu = QMenu(self)
         export_action = menu.addAction(tr("Export setlist image…"))
         menu.addSeparator()
-        rename_action = menu.addAction(tr("Rename..."))
+        # moum player's playlist: it is sent again whole, so edit a deck copy instead
+        rename_action = None if player else menu.addAction(tr("Rename..."))
+        duplicate_action = menu.addAction(tr("Duplicate to edit")) if player else None
         delete_action = menu.addAction(tr("Delete"))
         chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
         if chosen is export_action:
             self.export_setlist_requested.emit(playlist_id)
+        elif chosen is duplicate_action:
+            self.duplicate_playlist_requested.emit(playlist_id)
         elif chosen is rename_action:
             name, ok = QInputDialog.getText(self, tr("Rename playlist"), tr("Playlist name:"), text=current_name)
             if ok and name.strip():

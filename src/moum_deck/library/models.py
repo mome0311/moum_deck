@@ -67,6 +67,7 @@ class PlaylistInfo:
     name: str
     created_at: str = ""
     track_ids: list[int] = field(default_factory=list)
+    origin: str = "deck"     # 'player' = moum player's playlist (it rewrites it; read-only here)
 
 
 @dataclass

@@ -97,7 +97,8 @@ def test_old_schema_gets_the_new_columns_and_keeps_its_data(tmp_path):
     s.close()
 
     assert _columns(db, "play_history")[-1] == "source"          # appended at the end
-    assert _columns(db, "playlists")[-1] == "updated_at"
+    # updated_at (D4), then origin / origin_key (D-4 player_changes), appended at the end
+    assert _columns(db, "playlists")[-3:] == ["updated_at", "origin", "origin_key"]
     # tracks: only R3's release columns, appended at the end (the positional fast path relies on it)
     assert _columns(db, "tracks") == track_cols_before + list(dbmod.RELEASE_COLUMNS)
     assert [r[:len(track_cols_before)] for r in _dump(db, "tracks")] == tracks_before

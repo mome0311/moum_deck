@@ -1,0 +1,355 @@
+"""D-4 (moum player interop): moum player adds rows to player_changes while moum deck may be
+running; moum deck applies them in id order and deletes what it applied or cannot use. Every
+database lives in tmp_path."""
+import json
+import os
+import sqlite3
+import stat
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from moum_deck.library import db as db_mod
+from moum_deck.library import paths
+from moum_deck.library import player_changes as pc
+from moum_deck.library.db import LibraryStore, open_store
+from moum_deck.library.models import Track
+
+NOW = datetime(2026, 12, 15, 3, 0, tzinfo=timezone.utc)
+STAMP = "2026-12-15T02:00:00+00:00"
+
+
+def _add(db: Path, kind: str, rel_path=None, value=None, requested_at: str = STAMP):
+    """moum player's agreed SQL: one short transaction on its own connection."""
+    c = sqlite3.connect(db, timeout=5.0)
+    try:
+        c.execute("INSERT INTO player_changes (kind, rel_path, value, requested_at, source) "
+                  "VALUES (?, ?, ?, ?, 'player')", (kind, rel_path, value, requested_at))
+        c.commit()
+    finally:
+        c.close()
+
+
+def _left(db: Path) -> list[tuple]:
+    c = sqlite3.connect(db)
+    try:
+        return c.execute("SELECT kind, rel_path, value FROM player_changes ORDER BY id").fetchall()
+    finally:
+        c.close()
+
+
+@pytest.fixture
+def lib(tmp_path):
+    db = tmp_path / "lib.db"
+    store = LibraryStore(db, wal=True)
+    for name in ("a", "b", "c"):
+        store.upsert_track(Track(id=None, rel_path=str(tmp_path / "Music" / f"{name}.flac"), title=name.upper()))
+    yield store, db, tmp_path / "Music"
+    store.close()
+
+
+def _id(store, music, name):
+    return store.get_track_by_path(str(music / f"{name}.flac")).id
+
+
+def test_tables_match_the_agreed_shape(tmp_path):
+    db = tmp_path / "lib.db"
+    LibraryStore(db).close()
+    c = sqlite3.connect(db)
+    try:
+        cols = [(r[1], r[2], r[3]) for r in c.execute("PRAGMA table_info(player_changes)")]
+        assert cols == [("id", "INTEGER", 0), ("kind", "TEXT", 1), ("rel_path", "TEXT", 0),
+                        ("value", "TEXT", 0), ("requested_at", "TEXT", 1), ("source", "TEXT", 0)]
+        assert c.execute("SELECT name, version FROM deck_capabilities").fetchall() == [("player_changes", 1)]
+        pl = {r[1]: r[4] for r in c.execute("PRAGMA table_info(playlists)")}
+        assert pl["origin"] == "'deck'" and "origin_key" in pl
+        idx = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+        assert {"playlists_player_key", "idx_history_track_played"} <= idx
+    finally:
+        c.close()
+
+
+def test_rating_applies_and_the_latest_row_wins(lib):
+    store, db, music = lib
+    tracks = {t.id: t for t in store.all_tracks()}           # the shared objects the UI holds
+    a = str(music / "a.flac")
+    _add(db, "rating", a, "3")
+    _add(db, "rating", a, "5")
+    r = pc.apply_all(store, now=NOW)
+    assert (r.applied, r.invalid, r.kept) == (2, 0, 0)
+    assert store.get_track_by_path(a).rating == 5
+    assert tracks[_id(store, music, "a")].rating == 5
+    assert r.rating_track_ids == {_id(store, music, "a")}
+    assert _left(db) == []
+
+
+def test_played_is_added_once_with_source_player(lib):
+    store, db, music = lib
+    a = str(music / "a.flac")
+    _add(db, "played", a, "2026-12-14T21:00:00+00:00")
+    _add(db, "played", a, "2026-12-14T21:00:00+00:00")       # sent twice
+    r = pc.apply_all(store, now=NOW)
+    assert r.applied == 2 and r.history_changed
+    c = sqlite3.connect(db)
+    rows = c.execute("SELECT track_id, played_at, source FROM play_history").fetchall()
+    c.close()
+    assert rows == [(_id(store, music, "a"), "2026-12-14T21:00:00+00:00", "player")]
+    assert store.get_history(sources=("player",)) == [(_id(store, music, "a"), "2026-12-14T21:00:00+00:00")]
+    assert store.get_history() == []                         # Recent (deck loads) unchanged
+
+
+def test_playlist_is_created_renamed_and_replaced_by_key(lib):
+    store, db, music = lib
+    a, b, c = (str(music / f"{n}.flac") for n in "abc")
+    _add(db, "playlist", None, json.dumps({"key": "P1", "name": "Friday", "tracks": [a, b, a, str(music / "gone.flac")]}))
+    pc.apply_all(store, now=NOW)
+    [p] = store.list_playlists()
+    assert (p.name, p.origin) == ("Friday", "player")
+    assert p.track_ids == [_id(store, music, "a"), _id(store, music, "b")]   # double and missing left out
+    _add(db, "playlist", None, json.dumps({"key": "P1", "name": "Friday late", "tracks": [c, a]}))
+    r = pc.apply_all(store, now=NOW)
+    assert r.playlists_changed
+    [p2] = store.list_playlists()
+    assert p2.id == p.id and p2.name == "Friday late"
+    assert p2.track_ids == [_id(store, music, "c"), _id(store, music, "a")]
+    assert store.playlist_updated_at(p.id) == NOW.isoformat()
+    _add(db, "playlist_delete", None, json.dumps({"key": "P1"}))
+    pc.apply_all(store, now=NOW)
+    assert store.list_playlists() == []
+
+
+def test_playlist_delete_never_touches_a_deck_playlist(lib):
+    store, db, music = lib
+    own = store.create_playlist("Mine")
+    c = sqlite3.connect(db)
+    c.execute("UPDATE playlists SET origin_key = 'P1' WHERE id = ?", (own,))  # same key, but origin deck
+    c.commit()
+    c.close()
+    _add(db, "playlist_delete", None, json.dumps({"key": "P1"}))
+    assert pc.apply_all(store, now=NOW).applied == 1
+    assert [p.name for p in store.list_playlists()] == ["Mine"]
+
+
+def test_one_player_playlist_per_key(lib):
+    store, db, _music = lib
+    store.create_playlist("x")
+    c = sqlite3.connect(db)
+    c.execute("INSERT INTO playlists (name, created_at, origin, origin_key) VALUES ('A', 'now', 'player', 'K')")
+    with pytest.raises(sqlite3.IntegrityError):
+        c.execute("INSERT INTO playlists (name, created_at, origin, origin_key) VALUES ('B', 'now', 'player', 'K')")
+    c.close()
+
+
+@pytest.mark.parametrize("kind,rel,value,requested", [
+    ("rating", "a", "6", STAMP),
+    ("rating", "a", "3.5", STAMP),
+    ("rating", "a", None, STAMP),
+    ("played", "a", "yesterday", STAMP),
+    ("played", "a", "2026-12-17T00:00:00+00:00", STAMP),       # 2 days ahead
+    ("rating", "a", "3", "not a time"),
+    ("playlist", None, "{broken", STAMP),
+    ("playlist", None, json.dumps({"name": "no key", "tracks": []}), STAMP),
+    ("playlist", None, json.dumps({"key": "k", "name": "x", "tracks": "a"}), STAMP),
+    ("playlist", None, json.dumps({"key": "k", "name": "x", "tracks": ["x"] * 10_001}), STAMP),
+    ("playlist", None, json.dumps({"key": "k", "name": "x", "tracks": ["y" * 1_000_001]}), STAMP),
+    ("playlist_delete", None, "[]", STAMP),
+])
+def test_unusable_rows_are_dropped_and_the_rest_still_applies(lib, kind, rel, value, requested):
+    store, db, music = lib
+    rel = str(music / f"{rel}.flac") if rel else None
+    _add(db, kind, rel, value, requested)
+    _add(db, "rating", str(music / "b.flac"), "4")
+    r = pc.apply_all(store, now=NOW)
+    assert (r.invalid, r.applied) == (1, 1)
+    assert store.get_track_by_path(str(music / "b.flac")).rating == 4
+    assert _left(db) == []
+    assert store.list_playlists() == []
+
+
+def test_a_row_that_raises_is_rolled_back_alone(lib, monkeypatch):
+    store, db, music = lib
+    _add(db, "playlist", None, json.dumps({"key": "k", "name": "x", "tracks": [str(music / "a.flac")]}))
+    _add(db, "rating", str(music / "b.flac"), "2")
+    real = pc.track_id_for_rel_path
+    calls = []
+
+    def flaky(conn, rel):
+        calls.append(rel)
+        if rel.endswith("a.flac"):
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(conn, rel)
+    monkeypatch.setattr(pc, "track_id_for_rel_path", flaky)
+    r = pc.apply_all(store, now=NOW)
+    assert (r.invalid, r.applied) == (1, 1)
+    assert store.list_playlists() == []           # nothing of the failed row stays
+    assert store.get_track_by_path(str(music / "b.flac")).rating == 2
+
+
+def test_a_track_not_scanned_yet_is_kept_then_applied(lib, tmp_path):
+    store, db, music = lib
+    d = str(music / "d.flac")
+    _add(db, "rating", d, "5")
+    _add(db, "played", d, "2026-12-14T20:00:00+00:00")
+    r = pc.apply_all(store, now=NOW)
+    assert (r.kept, r.applied) == (2, 0)
+    assert len(_left(db)) == 2
+    store.upsert_track(Track(id=None, rel_path=d, title="D"))     # the deck scanned it
+    r = pc.apply_all(store, now=NOW)
+    assert (r.kept, r.applied) == (0, 2)
+    assert store.get_track_by_path(d).rating == 5
+    assert _left(db) == []
+
+
+def test_kept_rows_expire(lib):
+    store, db, music = lib
+    old = (NOW - timedelta(days=31)).isoformat()
+    _add(db, "rating", str(music / "missing.flac"), "5", old)
+    _add(db, "rating", str(music / "missing.flac"), "5", (NOW - timedelta(days=29)).isoformat())
+    _add(db, "colour", str(music / "a.flac"), "red", old)            # unknown kind: 90 days
+    _add(db, "colour", str(music / "a.flac"), "red", (NOW - timedelta(days=91)).isoformat())
+    r = pc.apply_all(store, now=NOW)
+    assert (r.expired, r.kept) == (2, 2)
+    assert [k for k, _r, _v in _left(db)] == ["rating", "colour"]
+
+
+def test_batches_move_past_kept_rows(lib, monkeypatch):
+    """600 rows that have to stay, then a rating: it is applied in the same pass, and no row is
+    read twice."""
+    store, db, music = lib
+    c = sqlite3.connect(db)
+    c.executemany("INSERT INTO player_changes (kind, rel_path, value, requested_at) VALUES ('rating', ?, '1', ?)",
+                  [(str(music / f"x{i}.flac"), STAMP) for i in range(600)])
+    c.commit()
+    c.close()
+    _add(db, "rating", str(music / "c.flac"), "4")
+    seen = []
+    real = pc.apply_batch
+
+    def spy(store_, after_id=0, **kw):
+        res = real(store_, after_id, **kw)
+        seen.append((after_id, res.last_id, res.full))
+        return res
+    monkeypatch.setattr(pc, "apply_batch", spy)
+    r = pc.apply_all(store, now=NOW)
+    assert store.get_track_by_path(str(music / "c.flac")).rating == 4
+    assert r.kept == 600 and r.applied == 1
+    assert seen[0][0] == 0 and seen[0][2] and seen[1][0] == seen[0][1] and not seen[-1][2]
+    assert len(_left(db)) == 600
+
+
+def test_windows_spelling_of_a_path_is_matched(lib, monkeypatch):
+    store, db, music = lib
+    monkeypatch.setattr(db_mod, "FOLD_PATHS", True)
+    a = store.get_track_by_path(str(music / "a.flac"))
+    store.update_track_fields(a.id, rel_path="C:\\Music\\House\\A.flac")
+    _add(db, "rating", "c:/music/house/a.FLAC", "2")
+    assert pc.apply_all(store, now=NOW).applied == 1
+    assert store.get_track(a.id).rating == 2
+    monkeypatch.setattr(db_mod, "FOLD_PATHS", False)             # elsewhere: exact only
+    _add(db, "rating", "c:/music/house/a.FLAC", "3")
+    assert pc.apply_all(store, now=NOW).kept == 1
+
+
+def test_old_database_gets_the_tables(tmp_path):
+    db = tmp_path / "old.db"
+    LibraryStore(db).close()
+    c = sqlite3.connect(db)
+    c.execute("DROP TABLE player_changes")
+    c.execute("DROP TABLE deck_capabilities")
+    c.execute("DROP INDEX playlists_player_key")
+    c.commit()
+    c.close()
+    s = LibraryStore(db)
+    assert s.has_player_changes and s.has_playlist_origin
+    s.close()
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root can write a read-only file")
+def test_read_only_file_without_the_tables_still_opens(tmp_path):
+    db = tmp_path / "ro.db"
+    LibraryStore(db).close()
+    c = sqlite3.connect(db)
+    c.execute("DROP TABLE player_changes")
+    c.execute("DROP TABLE deck_capabilities")
+    c.execute("DROP INDEX idx_history_track_played")
+    c.commit()
+    c.close()
+    os.chmod(db, stat.S_IREAD)
+    try:
+        s, _ = open_store(db, allow_recreate=False)
+        assert not s.has_player_changes
+        assert not pc.pending(s) and pc.apply_all(s).applied == 0
+        s.close()
+    finally:
+        os.chmod(db, stat.S_IWRITE | stat.S_IREAD)
+
+
+def test_rescan_requests_use_the_same_path_matching(tmp_path, monkeypatch):
+    from moum_deck.library.scanner import apply_rescan_requests
+    db = tmp_path / "lib.db"
+    store = LibraryStore(db)
+    try:
+        monkeypatch.setattr(db_mod, "FOLD_PATHS", True)
+        store.upsert_track(Track(id=None, rel_path=str(tmp_path / "A.flac"), title="A"))
+        c = sqlite3.connect(db)
+        c.execute("INSERT INTO rescan_requests (rel_path, requested_at) VALUES (?, ?)",
+                  (str(tmp_path / "a.FLAC").upper(), STAMP))
+        c.commit()
+        c.close()
+        res = apply_rescan_requests(store)
+        assert res.missing == 1        # matched the track; its file is not there -> dropped as missing
+    finally:
+        store.close()
+
+
+# ---- the main window ----------------------------------------------------------------------------
+def _wait(qapp, cond, timeout=30.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        qapp.processEvents()
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _close(w):
+    w.close()
+    w.controller_manager.stop()
+    w.usb_watcher.stop()
+    w.audio_engine.close()
+    w.library.close_all()
+
+
+def test_main_window_applies_changes_and_guards_player_playlists(qapp, tmp_path):
+    from moum_deck.ui.main_window import MainWindow
+
+    w = MainWindow()
+    try:
+        store = w.library.stores["local"][0]
+        a = str(tmp_path / "a.flac")
+        store.upsert_track(Track(id=None, rel_path=a, title="A"))
+        w.library.reload_local_after_external_change()
+        w._refresh_library_view()
+        db = paths.local_library_db_path()
+        _add(db, "rating", a, "4")
+        _add(db, "playlist", None, json.dumps({"key": "K1", "name": "From player", "tracks": [a]}))
+        w._external_watch.tick()                     # the commit is seen -> one pass
+        assert _wait(qapp, lambda: not _left(db) and not w._player_changes_running)
+        track = next(t for t in w.library_widget.model.tracks if t.rel_path == a)
+        assert track.rating == 4
+        [p] = [p for p in store.list_playlists() if p.origin == "player"]
+        assert any(q.id == p.id for q in w.library_widget._playlists)
+        # moum deck does not edit moum player's playlist (it would be overwritten)
+        assert w._add_tracks_to_playlist([track], p.id) == 0
+        w._on_rename_playlist_requested(p.id, "Renamed")
+        assert store.get_playlist(p.id).name == "From player"
+        w._on_remove_from_playlist(p.id, [track])
+        assert store.get_playlist(p.id).track_ids == [track.id]
+        copy = w._on_duplicate_playlist_requested(p.id)
+        dup = store.get_playlist(copy)
+        assert dup.origin == "deck" and dup.track_ids == [track.id]
+    finally:
+        _close(w)

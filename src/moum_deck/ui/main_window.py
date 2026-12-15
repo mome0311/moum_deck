@@ -9,6 +9,7 @@ both are built from the same swappable parts (header / deck / mixer / library)."
 from __future__ import annotations
 
 import logging
+import sqlite3
 import math
 import sys
 import threading
@@ -186,6 +187,10 @@ class MainWindow(QMainWindow):
         self._source_check_due = True            # also look once after start-up (registered while we were closed)
         # files whose tags another app rewrote (rescan_requests, R2): also once after start-up
         self._rescan_check_due = True
+        # changes moum player handed over (player_changes, D-4): also once after start-up
+        self._player_changes_due = True
+        self._player_changes_running = False
+        self._player_changes_refresh_due = False
         self._init_local_library_sources()
         # the library file was locked at start-up (moum player writing): a stand-in is used, and
         # the real file is taken as soon as it is free
@@ -444,6 +449,7 @@ class MainWindow(QMainWindow):
         self.library_widget.new_playlist_requested.connect(self._on_new_playlist_requested)
         self.library_widget.rename_playlist_requested.connect(self._on_rename_playlist_requested)
         self.library_widget.delete_playlist_requested.connect(self._on_delete_playlist_requested)
+        self.library_widget.duplicate_playlist_requested.connect(self._on_duplicate_playlist_requested)
         self.library_widget.add_to_playlist_requested.connect(self._on_add_to_playlist_requested)
         self.library_widget.tracks_dropped_on_playlist.connect(self._on_tracks_dropped_on_playlist)
         self.library_widget.deck_dropped_on_playlist.connect(self._add_deck_track_to_playlist)
@@ -2216,6 +2222,7 @@ class MainWindow(QMainWindow):
         self._job_source_id = None
         self._job_scan_folder = None
         self._source_check_due = True      # a folder registered by another app meanwhile: scanned when idle
+        self._player_changes_due = True     # rows for tracks the scan / import just added
         self.library_widget.hide_progress()
         self._refresh_library_view_keep_scroll()
         self._job_state = None
@@ -2293,6 +2300,8 @@ class MainWindow(QMainWindow):
         self._start_requested_rescans()
         self._source_check_due = True
         self._check_external_sources()
+        self._player_changes_due = True
+        self._start_player_changes()
 
     def _idle_source_check(self):
         """ExternalChangeWatcher's after_tick: a source check that had to wait (a job was
@@ -2303,6 +2312,62 @@ class MainWindow(QMainWindow):
             self._start_deferred_scans()
         if self._source_check_due and self._library_idle():
             self._check_external_sources()
+        if self._player_changes_due:
+            self._start_player_changes()
+        if self._player_changes_refresh_due and self._library_idle():
+            self._player_changes_refresh_due = False
+            self._refresh_library_view_keep_scroll()
+
+    def _start_player_changes(self):
+        """Apply what moum player handed over in player_changes (ratings, plays, its playlists):
+        one batch of rows per event-loop turn, on this thread (short transactions), then the
+        views are refreshed once. Not while a scan / import writes (tried again after it)."""
+        from ..library import player_changes
+
+        if not self._player_changes_due or self._player_changes_running or self._job_kind is not None:
+            return
+        self._player_changes_due = False
+        store = self.library.stores["local"][0]
+        try:
+            if not player_changes.pending(store):
+                return
+        except Exception:  # noqa: BLE001 - a background check must never take the window down
+            logger.exception("could not read player_changes")
+            return
+        self._player_changes_running = True
+        total = player_changes.BatchResult()
+
+        def step(after_id: int):
+            try:
+                if store.closed:
+                    return finish()
+                part = player_changes.apply_batch(store, after_id)
+                total.merge(part)
+            except sqlite3.OperationalError as exc:
+                # moum player is writing (the library stays locked past the busy wait): the
+                # rows are still there - tried again on the next check
+                logger.info("player_changes not applied yet (%s); trying again later", exc)
+                self._player_changes_due = True
+                return finish()
+            except Exception:  # noqa: BLE001
+                logger.exception("applying player_changes failed")
+                return finish()
+            if part.full and part.last_id > after_id:
+                QTimer.singleShot(0, self, lambda: step(part.last_id))
+            else:
+                finish()
+
+        def finish():
+            self._player_changes_running = False
+            if total.applied or total.invalid or total.expired:
+                logger.info("moum player changes: %d applied, %d not usable, %d expired, %d kept",
+                            total.applied, total.invalid, total.expired, total.kept)
+            if total.changed:
+                if self._library_idle():
+                    self._refresh_library_view_keep_scroll()
+                else:
+                    self._player_changes_refresh_due = True
+        step(0)
 
     def _start_requested_rescans(self):
         """Re-read the files another app (moum player) listed in rescan_requests after it
@@ -2649,7 +2714,8 @@ class MainWindow(QMainWindow):
         offered unfiltered)."""
         store, _ = self.library.stores["local"]
         playlist = store.get_playlist(playlist_id)
-        if playlist is None:
+        if playlist is None or self._is_player_playlist(playlist_id):
+            self._refresh_library_view_keep_scroll()   # put the dragged rows back
             return
         ids = [t.id for t in tracks if t.id in set(playlist.track_ids)]
         ids += [tid for tid in playlist.track_ids if tid not in set(ids)]   # never drop a track
@@ -2686,7 +2752,7 @@ class MainWindow(QMainWindow):
         """Del / context menu in a playlist: take the tracks out of it (not the library)."""
         store, _ = self.library.stores["local"]
         playlist = store.get_playlist(playlist_id)
-        if playlist is None:
+        if playlist is None or self._is_player_playlist(playlist_id):
             return
         gone = {t.id for t in tracks}
         store.set_playlist_tracks(playlist_id, [tid for tid in playlist.track_ids if tid not in gone])
@@ -2768,10 +2834,35 @@ class MainWindow(QMainWindow):
         self._last_playlist_id = store.create_playlist(name)
         self._refresh_library_view()
 
+    def _is_player_playlist(self, playlist_id) -> bool:
+        """moum player's playlist (it sends the whole playlist again, so edits here would be
+        lost): say so instead of editing it."""
+        store, _ = self.library.stores["local"]
+        playlist = store.get_playlist(playlist_id) if playlist_id is not None else None
+        if playlist is None or playlist.origin != "player":
+            return False
+        self.statusBar().showMessage(
+            tr('"{name}" comes from moum player - edit it there, or duplicate it to edit a copy here.',
+               name=playlist.name), 6000)
+        return True
+
     def _on_rename_playlist_requested(self, playlist_id, name: str):
+        if self._is_player_playlist(playlist_id):
+            return
         store, _ = self.library.stores["local"]
         store.rename_playlist(playlist_id, name)
         self._refresh_library_view()
+
+    def _on_duplicate_playlist_requested(self, playlist_id):
+        """A deck copy of a playlist (the way to edit one of moum player's)."""
+        store, _ = self.library.stores["local"]
+        playlist = store.get_playlist(playlist_id)
+        if playlist is None:
+            return None
+        new_id = store.duplicate_playlist(playlist_id, tr("{name} (copy)", name=playlist.name))
+        self._selected_playlist_id = new_id
+        self._refresh_library_view()
+        return new_id
 
     def _on_delete_playlist_requested(self, playlist_id):
         store, _ = self.library.stores["local"]
@@ -2796,7 +2887,7 @@ class MainWindow(QMainWindow):
         how many tracks were added."""
         store, _ = self.library.stores["local"]
         playlist = next((p for p in store.list_playlists() if p.id == playlist_id), None)
-        if playlist is None or not tracks:
+        if playlist is None or not tracks or self._is_player_playlist(playlist_id):
             return 0
         local = []
         for t in tracks:

@@ -432,4 +432,9 @@ JA_LIBRARY = {
         "ライブラリ表示: デッキを隠して、ウィンドウ全体をライブラリにします（Ctrl+L、Esc で戻る）",
     "Drag to resize the library - double-click to reset":
         "ドラッグでライブラリの高さを変更 / ダブルクリックで初期の高さに戻す",
+    '"{name}" comes from moum player - edit it there, or duplicate it to edit a copy here.':
+        '「{name}」は moum player のプレイリストです。moum player で編集するか、複製してこちらでコピーを編集してください。',
+    "{name} (copy)": "{name}（コピー）",
+    "FROM MOUM PLAYER": "MOUM PLAYER から",
+    "Duplicate to edit": "複製して編集",
 }
