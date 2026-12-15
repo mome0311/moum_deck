@@ -2741,12 +2741,28 @@ class MainWindow(QMainWindow):
             self._start_analysis(lambda: items, force=True)
 
     def _on_analyze_all(self):
+        if self._analysis_would_disturb_a_deck():
+            return
         rows = list(self.library.browse().rows)   # what this machine can play (hidden m4a would only fail)
 
         def gather():
             items = [library_jobs.AnalysisItem(r.store_key, r.store, r.store_root, r.track) for r in rows]
             return library_jobs.collect_unanalysed(items)
         self._start_analysis(gather, force=False)
+
+    def _analysis_would_disturb_a_deck(self) -> bool:
+        """Analysing every track keeps the CPU busy for a long time. While a deck is playing
+        (or being scratched), ask first; the safe answer (No) is the default. True = do not start."""
+        if self._job_kind is not None:               # another task: _begin_job says so
+            return False
+        if not any(d.in_hand for d in self.audio_engine.mixer.decks.values()):
+            return False
+        answer = QMessageBox.question(
+            self, tr("Analyze all"),
+            tr("A deck is playing. Analysing every track not analysed yet keeps the computer busy "
+               "for a while and can make the sound stutter.\n\nStart now?"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return answer != QMessageBox.Yes
 
     def _start_analysis(self, gather, force: bool):
         if not self._begin_job("analyze", "Analyzing  preparing..."):
