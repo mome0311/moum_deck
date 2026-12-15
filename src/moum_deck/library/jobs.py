@@ -164,6 +164,7 @@ def import_rekordbox_library(store: LibraryStore, library, xml_path: str = "",
     if read_tags is None:
         from .tags import read_tags
     result = RekordboxImportResult(missing=len(library.missing_files), unsupported=library.unsupported)
+    fresh_store = store.is_empty()      # nothing to re-read later: the tags are the import's
     tracks = library.tracks
     total = len(tracks)
     ids_by_key: dict[str, int] = {}
@@ -270,6 +271,9 @@ def import_rekordbox_library(store: LibraryStore, library, xml_path: str = "",
         store.set_meta(meta_key, json.dumps(made, ensure_ascii=False))
     if source_id is not None:
         store.add_source_tracks(source_id, imported_ids)
+    if fresh_store and not result.cancelled and result.imported:
+        from .scanner import mark_tags_current
+        mark_tags_current(store)
     return result
 
 

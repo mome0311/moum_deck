@@ -350,3 +350,12 @@ def test_settings_lists_the_sources_on_its_first_visit(qapp, window, tmp_path, f
     w._open_settings_section(1)                 # the first time the page is opened this session
     (sid,) = w.settings_page.library_rows
     assert {"rescan", "remove"} <= set(w.settings_page.library_rows[sid])
+
+
+def test_an_import_into_an_empty_library_is_not_re_read_later(tmp_path, files, store):
+    # a retag pass would replace rekordbox's titles / artists with the file's own tags
+    from moum_deck.library.scanner import needs_retag
+    a, b = files
+    import_rekordbox_library(store, parse_rekordbox_xml(_xml(tmp_path, a, b)), read_tags=_no_tags)
+    assert store.get_track_by_path(str(a.resolve())).artist == "Artist A"
+    assert not needs_retag(store)

@@ -42,6 +42,14 @@ def needs_retag(store: LibraryStore) -> bool:
     return stale and not store.is_empty()
 
 
+def mark_tags_current(store: LibraryStore) -> None:
+    """Record that every row's tags are as the current tag reader (or an import) wrote them,
+    so no retag pass follows. For a store that was empty before a scan or an import: a
+    retag after a rekordbox / Traktor import would replace the titles and artists taken over
+    from that app with the file's own tags."""
+    store.set_meta(_META_KEY, str(TAG_SCHEMA_VERSION))
+
+
 @dataclass
 class RetagResult:
     updated: int = 0
