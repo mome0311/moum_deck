@@ -94,7 +94,7 @@ def test_peak_memory_of_analysis_is_small_next_to_the_track():
     track_mb = x.nbytes / 2**20
     tracemalloc.start()
     try:
-        g = new.detect_bpm_and_grid(x, SR)
+        g = new.analyse_beat_grid(x, SR)       # detect_bpm_and_grid + bar lines / octave
         new.detect_key(x, SR)
         new.compute_waveform(x, SR)
         new.compute_waveform_detail(x, SR)

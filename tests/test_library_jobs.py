@@ -27,10 +27,13 @@ def music_folder(tmp_path):
     return root
 
 
-def test_analysis_version_is_5():
-    assert ANALYSIS_VERSION == 5
-    assert needs_analysis(BeatGridRecord(bpm=120.0, first_beat_sec=0.0, analysis_version=4))
-    assert not needs_analysis(BeatGridRecord(bpm=120.0, first_beat_sec=0.0, analysis_version=5))
+def test_analysis_version_is_6():
+    assert ANALYSIS_VERSION == 6
+    assert needs_analysis(BeatGridRecord(bpm=120.0, first_beat_sec=0.0, analysis_version=5))
+    assert not needs_analysis(BeatGridRecord(bpm=120.0, first_beat_sec=0.0, analysis_version=6))
+    # a grid edited by hand under an older detector is the user's work: not redone
+    assert not needs_analysis(BeatGridRecord(bpm=121.0, first_beat_sec=0.3, analysis_version=5,
+                                             analysed_bpm=120.0, analysed_first_beat_sec=0.0))
 
 
 def test_scan_progress_counts_first_then_reports_each_file(tmp_path, music_folder):
@@ -117,12 +120,12 @@ def test_bulk_analysis_cancel_and_skip_up_to_date(tmp_path, music_folder):
     store.close()
 
 
-def test_bulk_analysis_real_pipeline_writes_version_5(tmp_path, music_folder):
+def test_bulk_analysis_real_pipeline_writes_version_6(tmp_path, music_folder):
     store = LibraryStore(tmp_path / "lib.db")
     items = _items(store, music_folder)[:1]
     res = run_bulk_analysis(items, pause_sec=0)
     assert res.analyzed == 1 and not res.failed
-    assert store.get_beatgrid(items[0].track.id).analysis_version == 5
+    assert store.get_beatgrid(items[0].track.id).analysis_version == 6
     assert store.get_track(items[0].track.id).bpm
     store.close()
 
