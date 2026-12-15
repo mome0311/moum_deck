@@ -266,7 +266,7 @@ JA_HEADER_DECK_MIXER = {
     "Could not re-analyse this track": "この曲を再解析できませんでした",
     "Beat grid re-analysed: {bpm} BPM": "ビートグリッドを再解析しました: {bpm} BPM",
     "LOOP": "ループ",
-    "Loop {beats} beats · {state}": "ループ {beats}拍 · {state}",
+    "Loop {beats} beats · {state}": "Loop {beats}拍 · {state}",
     "on": "オン",
     "off": "オフ",
     "BEAT JUMP": "ビートジャンプ",

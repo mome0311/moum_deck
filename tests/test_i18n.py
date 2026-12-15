@@ -29,24 +29,25 @@ def test_english_is_the_source_text():
 
 def test_japanese_lookup_placeholders_and_fallback():
     i18n.set_language("ja")
-    # labels (buttons, menus, headings) stay English; descriptions are translated
-    assert tr("Settings") == "Settings"
-    assert tr("Scan folder...") == "Scan folder..."
-    assert tr("Waveform: {n} beats", n=16) == "Waveform: 16 beats"
+    # menus, headings, settings and buttons are Japanese; the names a DJ reads off the hardware stay English
+    assert tr("Settings") == "設定"
+    assert tr("Scan folder...") == "フォルダーをスキャン..."
+    assert tr("SYNC") == "SYNC" and tr("KEY LOCK") == "KEY LOCK" and tr("HOT CUE") == "HOT CUE"
+    assert tr("Waveform: {n} beats", n=16) == "波形: 16拍"
     assert tr('Added "{title}" to "{name}"', title="A", name="B") == "「A」を「B」に追加しました"
     assert tr("Changing the sample rate takes effect after a restart.") !=         "Changing the sample rate takes effect after a restart."
     # no entry: the English text, formatted - never an error
     assert tr("Totally new sentence {x}.", x=1) == "Totally new sentence 1."
     assert "Totally new sentence {x}." in i18n.missing()
     # placeholders that do not match do not raise either
-    assert tr("Settings", nothing=1) == "Settings"
+    assert tr("Settings", nothing=1) == "設定"
 
 
 def test_plural_helper_and_unknown_language():
     assert trn("{n} track", "{n} tracks", 1) == "1 track"
     assert trn("{n} track", "{n} tracks", 2) == "2 tracks"
     i18n.set_language("ja")
-    assert trn("{n} track", "{n} tracks", 5) == "5 tracks"                   # a label: English
+    assert trn("{n} track", "{n} tracks", 5) == "5曲"
     assert trn("{n} track will be removed from the moum deck library.",
                "{n} tracks will be removed from the moum deck library.", 5).count("5曲") == 1
     assert i18n.normalize("fr") == "en" and i18n.normalize("ja") == "ja"
@@ -58,7 +59,7 @@ def test_tr_result_remembers_its_source():
     t = tr("Remove")
     assert isinstance(t, str) and t.src == "Remove" and t.kw == {}
     i18n.set_language("ja")
-    assert tr("Remove") == "Remove" and tr("Remove").src == "Remove"
+    assert tr("Remove") == "削除" and tr("Remove").src == "Remove"
     t = tr("No controllers connected.")
     assert t != "No controllers connected." and t.src == "No controllers connected."
 
@@ -225,14 +226,14 @@ def test_switching_the_language_updates_the_main_window_live(window):
 
     w._set_ui_language("ja")
     assert i18n.language() == "ja"
-    # buttons, menus, headings and column headers stay English ...
-    assert w.header.settings_button.toolTip() == "Settings"
-    assert _menu_titles(w)[0] == "&File"
+    # menus, headings and buttons are Japanese; DJ names and the library's column headers stay English ...
+    assert w.header.settings_button.toolTip() == "設定"
+    assert _menu_titles(w)[0] == "ファイル(&F)"
     assert deck.sync_toggle.text() == "SYNC"
     assert deck.mode_segment.buttons["loop"].text() in ("LOOP", "Loop")
     assert w.mixer_widget.limiter_button.text() in ("LIMITER", "Limiter")
-    assert w.library_widget.analyze_all_button.text() == "ANALYZE ALL"
-    assert w.library_widget.heading._l1 == "Collection"
+    assert w.library_widget.analyze_all_button.text() == "すべて解析"
+    assert w.library_widget.heading._l1 == "コレクション"
     assert w.library_widget.model.headerData(2, Qt.Horizontal) in ("TITLE", "Title")
     # ... descriptions (hints, tooltips, empty states) are Japanese
     assert w.library_widget.search_box.placeholderText().startswith("タイトル")
@@ -273,12 +274,12 @@ def test_the_settings_language_segment_switches_the_window_and_rebuilds_settings
     page.language_segment.buttons["ja"].click()
     qtbot.wait(50)                                        # the page rebuilds on the next event-loop turn
     assert i18n.language() == "ja" and w.settings.ui_language == "ja"
-    assert page.done_button.text() == "Done"                          # a button: English
+    assert page.done_button.text() == "完了"
     assert page.language_segment.current() == "ja"
     # pages that are not on screen are rebuilt in the new language the next time they open
     assert w.onboarding_page is None and w.setup_page is None
     w.show_onboarding()
-    assert w.onboarding_page.skip_button.text() == "Skip setup"
+    assert w.onboarding_page.skip_button.text() == "セットアップをスキップ"
 
 
 def test_run_time_texts_are_made_in_the_live_language(window):
@@ -287,7 +288,7 @@ def test_run_time_texts_are_made_in_the_live_language(window):
     w.statusBar().clearMessage()
     deck = w.deck_widgets["1"]
     deck.set_loop_info(8, True)
-    assert deck.loop_status_label.text() == "Loop 8 beats · on"      # a label: English
+    assert deck.loop_status_label.text() == "Loop 8拍 · オン"
     w._refresh_deck_ui()
     from moum_deck.library.sources import LibrarySource, RemovalPlan
     plan = RemovalPlan(LibrarySource(1, "folder", "x", "", 3), [1, 2, 3], 0, 1)
@@ -356,3 +357,34 @@ def test_the_unwrapped_string_scan_actually_catches_things(tmp_path):
         'QMessageBox.warning(self, "Title here", "Body text here")\n'
         'combo.addItem(tr("Light"), "light")\n', encoding="utf-8")
     assert [t for _l, t in _unwrapped_in(snippet)] == ["Hello world", "Loaded  tracks", "Title here", "Body text here"]
+
+
+# ---- the policy: everything is translated except the kept English names ---------------------------
+def test_every_wrapped_text_is_translated_or_a_kept_english_name():
+    missing = [(f, k) for k, f in _wrapped_keys().items() if i18n.needs_translation(k) and k not in JA]
+    assert not missing, missing
+
+
+def test_no_translation_is_just_the_english_text_copied():
+    """An entry equal to its key is a translation somebody forgot: either translate it or put
+    the text in KEEP_ENGLISH."""
+    same = [k for k, v in JA.items() if k == v and i18n.needs_translation(k)]
+    assert not same, same
+
+
+def test_the_kept_english_names_are_not_translated_in_japanese():
+    i18n.set_language("ja")
+    for name in sorted(i18n.KEEP_ENGLISH):
+        if "{" not in name:
+            assert tr(name) == name, name
+
+
+def test_a_missing_translation_is_reported_but_symbols_and_kept_names_are_not():
+    i18n.set_language("ja")
+    tr("A sentence nobody translated yet")
+    tr("Nobody translated this label")
+    tr("{n} / {m}", n=1, m=2)
+    tr("SYNC")
+    assert i18n.missing() == {"A sentence nobody translated yet", "Nobody translated this label"}
+    assert not i18n.needs_translation("{ms} ms") and not i18n.needs_translation("#")
+    assert i18n.needs_translation("Settings") and not i18n.needs_translation("HOT CUE")

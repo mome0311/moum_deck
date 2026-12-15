@@ -15,19 +15,17 @@ so widgets built with it can be re-translated in place when the language changes
 Hardware labels (CUE, PLAY, SYNC, KEY LOCK, LOOP, FX, ...) are deliberately not wrapped: the
 controller prints them in English.
 
-Scope of the Japanese UI: only DESCRIPTIVE text is translated - explanations, help text,
-tooltips, instructions, status / progress messages and dialogs. Buttons, menus, headings,
-column headers, option names and other short labels stay English, like the hardware and
-most DJ software (the user asked for exactly this). `is_descriptive()` decides: a sentence
-(ends with . ! ? :, or contains one), five or more words, or one of the short messages in
-`_SHORT_MESSAGES`. The dictionary keeps the label translations anyway (unused for now).
+Scope of the Japanese UI: everything the screens say is translated - menus, headings, settings,
+buttons, dialogs, hints, status messages - except the names a DJ reads off the hardware and the
+software (CUE, SYNC, KEY LOCK, LOOP, HOT CUE, BEAT JUMP, GAIN, FX names, the library's column
+headers, ...) and the names of two features (Controller Setup, Partner PC): those are listed in `KEEP_ENGLISH`, whatever the dictionary says about them. A text
+that is not in the dictionary and not in `KEEP_ENGLISH` is a missing translation (`missing()`).
 """
 from __future__ import annotations
 
 import logging
 import re
 import sys
-from functools import lru_cache
 
 logger = logging.getLogger(__name__)
 
@@ -78,42 +76,31 @@ def system_language() -> str:
         return DEFAULT_LANGUAGE
 
 
-# short texts that are messages / instructions (translated), not labels (kept English)
-_SHORT_MESSAGES = frozenset({
-    "Recording saved: {path}", "Recording saved (audio only): {path}", "Writing the recording to disk...",
-    "USB drive removed", "Cancelling...",
-    "Scanning  counting files...", "Importing  reading library file...", "Reading tags  starting...",
-    "Import cancelled: {n} tracks", "Import finished: {n} tracks",
-    "Analysis cancelled: {n} analysed", "Analysis finished: {n} analysed", ", {k} failed",
-    'Added "{title}" to "{name}"', "No track loaded", "Drop a track here", "Press a key…",
-    "No track selected", "Click a row", "No tracks", "Last scanned {when}", "Last scanned: unknown",
-    "not found right now", "Not mapped yet", "{n} messages received", "⚠ read error: {err}",
-    "Listening…", "Detecting the control… {hint}", "Calibrating…", "Ready to save", "Testing…",
-    "Press test passed", "Turn fully left", "Turn fully right", "Leave the jog untouched",
-    "No controller found yet", "Playing a short tone…", "Could not play: {exc}",
-    "No controller connected", "You're all set", "Have a good set", "None connected yet",
-    "Not added yet", "Recording to {path}",
-    "Recording saved", "Audio: {path}", "Video: {path}", "Show in Explorer", "Show in Finder",
-    "this computer", "the USB drive",   # inserted into a translated sentence
+# Names that stay English in the Japanese UI: what a DJ reads on the controller and in other DJ
+# software (the same words the hardware prints), the library's column headers, effect names and
+# the names of devices / services.
+KEEP_ENGLISH = frozenset({
+    "CUE", "Cue", "Cue {n}", "CUE/MST", "SYNC", "Sync", "KEY LOCK", "Key Lock", "TAP", "LOOP", "BEAT JUMP",
+    "HOT CUE", "Hot Cue 1", "Hot Cue 2", "Hot Cue 3", "Hot Cue 4", "GRID", "TEMPO", "KEY", "BPM", "BPM / key",
+    "GAIN", "HI", "MID", "LOW", "FILTER", "MASTER", "LIMITER", "VOL", "PHONES", "FX",
+    "Echo", "Reverb", "Flanger", "Crush",
+    "TITLE", "ARTIST", "ALBUM", "RATING", "TIME", "SOURCE", "ADDED", "GENRE", "#",
+    "PC", "CD", "USB · {name}", "iTunes / Music", "{ms} ms", "{frames} · {ms} ms",
+    "SETLIST", "PARTNER", "REMOTE",
+    "Controller Setup", "Controller Setup...", "Controller Setup…", "Partner PC", "Partner PC...", "Partner PC: {msg}",
 })
+_WORDS = re.compile(r"[A-Za-z]{2}")
 
 
-@lru_cache(maxsize=None)
-def is_descriptive(text: str) -> bool:
-    """True for explanations / messages (translated), False for labels (kept English)."""
-    if text in _SHORT_MESSAGES:
-        return True
-    core = re.sub(r"\{[^}]*\}", "X", text.strip())
-    if core.endswith(("...", "…")):          # "Scan folder..." is a menu item, not a sentence
-        core = core.rstrip(".…").rstrip()
-    if re.search(r"[.!?:]\s*$", core) or re.search(r"[.!?]\s+[A-Z]", core):
-        return True
-    return len(re.findall(r"[A-Za-z0-9']+", core)) >= 5
+def needs_translation(text: str) -> bool:
+    """True for a text the Japanese UI has to have an entry for: it has words in it (not just
+    placeholders and symbols) and it is not one of the names kept in English."""
+    return text not in KEEP_ENGLISH and bool(_WORDS.search(re.sub(r"\{[^}]*\}", "", text)))
 
 
 def _ja_text(text: str) -> str | None:
-    """The Japanese text for a descriptive `text`; None for labels / missing entries."""
-    if not is_descriptive(text):
+    """The Japanese text for `text`; None for the names kept in English and for missing entries."""
+    if text in KEEP_ENGLISH:
         return None
     return _ja().get(text)
 
@@ -131,7 +118,7 @@ def translate(text: str) -> str:
     if _language == "ja":
         out = _ja_text(text)
         if out is None:
-            if is_descriptive(text) and text not in _ja():
+            if needs_translation(text) and text not in _ja():
                 _missing.add(text)
             return text
         return out

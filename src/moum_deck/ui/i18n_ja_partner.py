@@ -11,11 +11,11 @@ JA_PARTNER = {
     "to. Nothing goes over the internet. Turn it off when you are not playing with a partner.":
         "オンの間、この PC は同じネットワーク（LAN／Wi-Fi）に自分の名前を知らせ、接続を受け付けます。"
         "インターネットは使いません。相手と一緒に使わないときはオフにしてください。",
-    "This PC's name": "This PC's name",
-    "Other moum deck PCs": "Other moum deck PCs",
-    "Connect": "Connect",
-    "Disconnect": "Disconnect",
-    "Forget pairing": "Forget pairing",
+    "This PC's name": "このPCの名前",
+    "Other moum deck PCs": "ほかの moum deck の PC",
+    "Connect": "接続",
+    "Disconnect": "切断",
+    "Forget pairing": "ペアリングを解除",
     "paired": "ペアリング済み",
     "new": "新規",
     "Connected to {name}.": "{name} に接続しました。",
@@ -30,8 +30,8 @@ JA_PARTNER = {
     "Connected to partner PC {name}": "Partner PC {name} に接続しました",
     "Partner PC disconnected: {reason}": "Partner PC との接続が切れました: {reason}",
     "Partner PC: {msg}": "Partner PC: {msg}",
-    "Audio": "Audio",
-    "Off": "Off",
+    "Audio": "オーディオ",
+    "Off": "オフ",
     "Send my audio to the partner": "自分の音を相手へ送る",
     "Receive the partner's audio (mixed into my output)": "相手の音を受け取る（自分の出力に混ぜる）",
     "While sending, keep this PC's speakers silent (headphones keep working)":
