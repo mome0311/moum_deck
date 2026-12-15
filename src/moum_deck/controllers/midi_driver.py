@@ -3,6 +3,7 @@ hardcoded per-device layout, so any class-compliant MIDI DJ controller can be dr
 once its mapping is known (built-in default or user-taught via MIDI Learn)."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -16,6 +17,16 @@ from .led_state import MAX_PADS, DeckLedState
 from .midi_mapping import ACTION_CC_MODE, CC_MODE_BIPOLAR, CC_MODE_RELATIVE64, CC_MODE_TRIGGER, MidiMapping, parse_target
 
 _ENUMERATE_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
+# why MIDI ports cannot be listed at all (no MIDI backend, e.g. python-rtmidi missing on a
+# Python it has no build for), None while listing works: shown in Settings > Controllers
+_backend_problem: str | None = None
+
+
+def backend_problem() -> str | None:
+    """Why the last MIDI port listing failed (MIDI cannot be used at all), None when it
+    worked or has not run yet."""
+    return _backend_problem
 LED_RESEND_SEC = 2.0   # re-send an unchanged LED this often (device may have reset it)
 
 
@@ -93,12 +104,19 @@ class GenericMidiDriver:
         # python-rtmidi's CoreMIDI backend (macOS) reported a port's name as None while
         # several controller managers were polling at once, and a None name broke the
         # device list. Nameless ports are dropped either way.
+        global _backend_problem
         with _ENUMERATE_LOCK:
             try:
                 names = mido.get_input_names()
-            except Exception:  # noqa: BLE001 - no MIDI backend available in this environment
+            except Exception as exc:  # noqa: BLE001 - no MIDI backend available in this environment
+                problem = f"{type(exc).__name__}: {exc}"
+                if problem != _backend_problem:
+                    logger.warning("MIDI controllers unavailable: %s", problem)   # once, not every scan
+                _backend_problem = problem
                 return []
+            _backend_problem = None
         return [n for n in names if isinstance(n, str) and n]
+
 
     # ---- MIDI Learn -----------------------------------------------------
     def start_learning(self, target: str):

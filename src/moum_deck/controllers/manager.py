@@ -25,6 +25,7 @@ from .hid_driver import GenericHidDriver, device_key, find_device_path
 from .errorlog import RateLimitedLog
 from .hid_mapping import HidMapping
 from .led_state import LedMeter, compute_deck_led_state, test_led_state
+from . import midi_driver
 from .midi_driver import GenericMidiDriver
 from .midi_mapping import MidiMapping, default_mapping_for_port, is_known_device, known_default_for_port
 from .s2mk3 import S2Mk3Driver, default_s2mk3_mapping, with_s2mk3_defaults
@@ -164,6 +165,11 @@ class ControllerManager:
             active = set(self._active)
         return [(cid, kind, label, self.device_enabled(cid, kind, label), cid in active)
                 for cid, (kind, label) in sorted(detected.items(), key=lambda kv: kv[1][1].lower())]
+
+    def midi_unavailable(self) -> str | None:
+        """Why no MIDI controller can be used at all (the MIDI library did not load), None
+        when MIDI works. HID controllers are not affected."""
+        return midi_driver.backend_problem()
 
     def set_device_enabled(self, cid: str, enabled: bool):
         self.settings.device_enabled[cid] = bool(enabled)

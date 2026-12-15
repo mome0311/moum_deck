@@ -598,6 +598,16 @@ class SettingsPage(QWidget):
         detected = self.manager.detected_devices() if self.manager is not None else []
         cl.addSpacing(8)
         cl.addWidget(_tile_heading(tr("Devices"), tr("Which connected devices moum deck uses as controllers")))
+        problem = self.manager.midi_unavailable() if self.manager is not None else None
+        self.midi_problem_label = None
+        if problem:
+            note = label(tr("MIDI controllers can't be used: the MIDI library (python-rtmidi) could not be loaded. "
+                            "This happens on a Python it has no build for, such as Python 3.13; the installer "
+                            "version includes it. HID controllers still work."), 13, 600, theme.WARNING)
+            note.setWordWrap(True)
+            note.setToolTip(problem)
+            self.midi_problem_label = note
+            cl.addWidget(note)
         if not detected:
             cl.addWidget(_body(tr("No MIDI or HID controller devices found.")))
             return

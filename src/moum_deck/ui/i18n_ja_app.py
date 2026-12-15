@@ -113,6 +113,12 @@ JA_MAIN = {
         "他のアプリ（moum playerなど）がライブラリを長く使用していたため、このフォルダの{n}個のファイルを"
         "読み込めませんでした。今はフォルダが見つかりません（ドライブが外された可能性があります）:"
         "\n{path}\n\nフォルダが戻ったら、設定 > ライブラリ でこのフォルダの「再スキャン」を押してください。",
+    "MIDI controllers can't be used: the MIDI library (python-rtmidi) could not be loaded. "
+    "This happens on a Python it has no build for, such as Python 3.13; the installer "
+    "version includes it. HID controllers still work.":
+        "MIDI コントローラーは使えません: MIDI の部品（python-rtmidi）を読み込めませんでした。"
+        "対応していない Python（Python 3.13 など）で起動したときに起こります。インストーラー版には"
+        "含まれています。HID のコントローラーは使えます。",
     "Scanning a folder another app added: {path}": "他のアプリが追加したフォルダをスキャンしています: {path}",
     "{mount} was written by a newer moum deck. It can be read, but update this app to be safe.":
         "{mount}は新しいバージョンのmoum deckで作成されています。読み込めますが、安全のためアプリを更新してください。",
