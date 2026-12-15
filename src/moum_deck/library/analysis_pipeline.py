@@ -23,6 +23,10 @@ WAVEFORM_BUCKET_SIZE = analysis_mod.WAVEFORM_BUCKET
 # 4 = tempo refined by beat-phase drift across the track (synced decks drifted apart)
 # 5 = improved BPM / beat-grid detector (audio/analysis.py) - everything is redone.
 ANALYSIS_VERSION = 5
+# analysis_version of a grid taken over from another DJ app (rekordbox import): stored as a
+# hand-edited grid (the analysis keeps it), but the track still needs one analysis run here
+# for its waveform (and its key when the import had none).
+IMPORTED_GRID_VERSION = 0
 
 
 def grid_is_edited(grid: BeatGridRecord | None) -> bool:
@@ -36,7 +40,7 @@ def needs_analysis(grid: BeatGridRecord | None) -> bool:
     if grid is None:
         return True
     if grid_is_edited(grid):
-        return False
+        return grid.analysis_version == IMPORTED_GRID_VERSION
     return grid.analysis_version < ANALYSIS_VERSION
 
 
@@ -73,6 +77,12 @@ def analyze_and_store(store: LibraryStore, store_root: Path | None, track: Track
     waveform = analysis_mod.compute_waveform(loaded.samples, loaded.samplerate, bucket_size=WAVEFORM_BUCKET_SIZE)
 
     existing = store.get_beatgrid(track.id)
+    imported = grid_is_edited(existing) and existing.analysis_version == IMPORTED_GRID_VERSION
+    key_code = key.camelot
+    if imported:   # the key the other app gave stays (it may be the user's own correction)
+        stored = store.get_track(track.id)
+        if stored is not None and stored.musical_key:
+            key_code = stored.musical_key
     if keep_edited_grid and grid_is_edited(existing):
         # the user's grid edits stay: only the "as analysed" copy (GRID RESET) is refreshed
         store.set_beatgrid(track.id, BeatGridRecord(
@@ -84,9 +94,9 @@ def analyze_and_store(store: LibraryStore, store_root: Path | None, track: Track
                                                     analysis_version=ANALYSIS_VERSION))
         shown_bpm = grid.bpm
     store.set_waveform(track.id, waveform.bucket_size, waveform.samplerate, waveform.peaks.tobytes())
-    store.update_track_fields(track.id, bpm=shown_bpm, musical_key=key.camelot, duration_sec=loaded.duration_sec)
+    store.update_track_fields(track.id, bpm=shown_bpm, musical_key=key_code, duration_sec=loaded.duration_sec)
 
     track.bpm = shown_bpm
-    track.musical_key = key.camelot
+    track.musical_key = key_code
     track.duration_sec = loaded.duration_sec
     return track

@@ -189,6 +189,12 @@ CREATE INDEX IF NOT EXISTS idx_source_tracks_track ON source_tracks(track_id);
 """
 
 
+def _version(value) -> int:
+    """beatgrid.analysis_version as stored: NULL (rows from before the column) is 1; 0 is a
+    real value (a grid imported from another app, analysis_pipeline.IMPORTED_GRID_VERSION)."""
+    return 1 if value is None else int(value)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -825,7 +831,7 @@ class LibraryStore:
         if not rows:
             return None
         return BeatGridRecord(bpm=rows[0]["bpm"], first_beat_sec=rows[0]["first_beat_sec"],
-                              analysis_version=rows[0]["analysis_version"] or 1,
+                              analysis_version=_version(rows[0]["analysis_version"]),
                               analysed_bpm=rows[0]["analysed_bpm"],
                               analysed_first_beat_sec=rows[0]["analysed_first_beat_sec"])
 
@@ -945,7 +951,7 @@ class LibraryStore:
     def beatgrid_states(self) -> dict[int, tuple[int, bool]]:
         """track id -> (analysis_version, hand_edited) of its stored beat grid; tracks
         without a grid are absent. One query instead of a get_beatgrid() per track."""
-        return {r["track_id"]: (r["analysis_version"] or 1, r["analysed_bpm"] is not None)
+        return {r["track_id"]: (_version(r["analysis_version"]), r["analysed_bpm"] is not None)
                 for r in self._query("SELECT track_id, analysis_version, analysed_bpm FROM beatgrid")}
 
     # ---- meta (key/value) -----------------------------------------------------

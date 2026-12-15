@@ -432,4 +432,13 @@ JA_LIBRARY = {
         "ライブラリ表示: デッキを隠して、ウィンドウ全体をライブラリにします（Ctrl+L、Esc で戻る）",
     "Drag to resize the library - double-click to reset":
         "ドラッグでライブラリの高さを変更 / ダブルクリックで初期の高さに戻す",
+    "rekordbox import finished: {n} tracks": "rekordbox の読み込みが完了しました: {n}曲",
+    "{n} beat grids": "ビートグリッド {n}曲",
+    "hot cues for {n} tracks": "ホットキュー {n}曲",
+    "{n} playlists": "プレイリスト {n}件",
+    " - {n} files were not found on this computer": "（{n}曲はこのコンピューターにファイルが見つかりませんでした）",
+    "rekordbox library (imported earlier)": "rekordbox ライブラリ (以前に読み込み済み)",
+    "Import rekordbox XML...": "rekordbox XML を読み込み...",
+    "Select rekordbox.xml": "rekordbox.xml を選択",
+    "Import rekordbox library…": "rekordbox ライブラリを読み込み…",
 }

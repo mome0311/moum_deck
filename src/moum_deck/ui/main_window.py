@@ -773,6 +773,7 @@ class MainWindow(QMainWindow):
         file_menu = menu_bar.addMenu(tr("&File"))
         file_menu.addAction(tr("Scan folder..."), self._prompt_scan_folder)
         file_menu.addAction(tr("Import iTunes/Music..."), self._prompt_itunes_import)
+        file_menu.addAction(tr("Import rekordbox XML..."), self._prompt_rekordbox_import)
         file_menu.addAction(tr("Analyze all (unanalysed)"), self._on_analyze_all)
         file_menu.addSeparator()
         file_menu.addAction(tr("Export library as CSV..."), self._export_library_csv)
@@ -879,6 +880,11 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(self, tr("Select iTunes/Music Library.xml"), filter="XML (*.xml)")
         if path:
             self._on_itunes_import(path)
+
+    def _prompt_rekordbox_import(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("Select rekordbox.xml"), filter="XML (*.xml)")
+        if path:
+            self._on_rekordbox_import(path)
 
     def _export_library_csv(self):
         from ..library.export import export_tracks_csv
@@ -2244,6 +2250,9 @@ class MainWindow(QMainWindow):
                 tr("Tag update cancelled: {n} tracks", n=n) if cancelled else tr("Tag update finished: {n} tracks", n=n), 6000)
             if kind == "rescan" and result.failed:
                 self._schedule_rescan_retry()
+        elif kind == "import" and isinstance(result, library_jobs.RekordboxImportResult):
+            self._refresh_library_sidebar()           # the imported playlists
+            self.statusBar().showMessage(self.rekordbox_summary(result), 10000)
         elif kind == "import":
             n = result.imported
             self.statusBar().showMessage(
@@ -2469,7 +2478,11 @@ class MainWindow(QMainWindow):
 
     def _on_itunes_import(self, xml_path: str):
         from ..library.itunes_import import parse_itunes_library
+        from ..library.rekordbox_import import is_rekordbox_xml
 
+        if is_rekordbox_xml(xml_path):     # a rekordbox export picked in the iTunes dialog
+            self._on_rekordbox_import(xml_path)
+            return
         store, _ = self.library.stores["local"]
         if not self._begin_job("import", tr("Importing  reading library file...")):
             return
@@ -2489,6 +2502,45 @@ class MainWindow(QMainWindow):
                 library_sources.finish_source(store, source_id)
             return result
         self._run_job("import", work)
+
+    def _on_rekordbox_import(self, xml_path: str):
+        """rekordbox.xml -> tracks, beat grids, hot cues, loops and playlists (a background job)."""
+        from ..library.rekordbox_import import parse_rekordbox_xml
+
+        store, _ = self.library.stores["local"]
+        if not self._begin_job("import", tr("Importing  reading library file...")):
+            return
+        source_id = library_sources.record_rekordbox(store, xml_path)
+        self._own_source_ids.add(source_id)
+        self._job_source_id = source_id
+        self._push_job_state(tr("Importing  reading library file..."), 0, 0)
+
+        def work(progress, should_cancel):
+            lib = parse_rekordbox_xml(Path(xml_path))   # RekordboxLibraryError -> shown as error
+            result = library_jobs.import_rekordbox_library(store, lib, xml_path=str(xml_path), progress=progress,
+                                                           should_cancel=should_cancel, yield_sec=0.002,
+                                                           source_id=source_id)
+            if not result.cancelled:
+                library_sources.finish_source(store, source_id)
+            return result
+        self._run_job("import", work)
+
+    @staticmethod
+    def rekordbox_summary(result) -> str:
+        """The status line after a rekordbox import (what came over, what did not)."""
+        if result.cancelled:
+            return tr("Import cancelled: {n} tracks", n=result.imported)
+        bits = [tr("rekordbox import finished: {n} tracks", n=result.imported)]
+        if result.grids:
+            bits.append(tr("{n} beat grids", n=result.grids))
+        if result.cues:
+            bits.append(tr("hot cues for {n} tracks", n=result.cues))
+        if result.playlists:
+            bits.append(tr("{n} playlists", n=result.playlists))
+        text = ", ".join(bits)
+        if result.missing:
+            text += tr(" - {n} files were not found on this computer", n=result.missing)
+        return text
 
     # ---- library sources (Settings > Library) ---------------------------------------------
     def _sync_settings_sources(self):
@@ -2532,6 +2584,8 @@ class MainWindow(QMainWindow):
         if src.kind == library_sources.KIND_FOLDER:
             # the row may hold moum player's lower-cased spelling; track paths need the real one
             self._on_scan_folder(library_sources.canonical_folder(src.path), source_id=src.id)
+        elif src.kind == library_sources.KIND_REKORDBOX:
+            self._on_rekordbox_import(src.path)
         else:
             self._on_itunes_import(src.path)
 
@@ -3257,6 +3311,10 @@ class MainWindow(QMainWindow):
             self.settings_page.set_job_state(self._job_state)
             self.settings_page.scan_folder_requested.connect(self._prompt_scan_folder)
             self.settings_page.itunes_import_requested.connect(self._prompt_itunes_import)
+            self.settings_page.rekordbox_import_requested.connect(self._prompt_rekordbox_import)
+            # the page was built before it had the snapshot: without this the first visit
+            # showed no sources and no track count (until a job started or Settings reopened)
+            self.settings_page.refresh_library()
             self.stack.addWidget(self.settings_page)
         else:
             self.settings_page.load(self.settings)
