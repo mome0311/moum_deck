@@ -58,6 +58,12 @@ class ChannelStripWidget(QWidget):
         outer.setContentsMargins(0, 0, 0, 0)
         self.set_compact(False)
 
+    def set_tight(self, tight: bool):
+        """Short mixer (4 decks on 1366x768 screens): closer knob rows, so the channel fader
+        keeps its travel."""
+        if self._body is not None and self._body.layout() is not None and not self._stacked:
+            self._body.layout().setSpacing(3 if tight else 8)
+
     def set_compact(self, compact: bool):
         """2 decks: label *under* each knob, so a strip is only as wide as its knob and
         the whole mixer can be narrower (more room for the decks). 4 decks: label beside a
@@ -291,6 +297,8 @@ class MixerWidget(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(20, 20, 20, 20)
         lay.setSpacing(14)
+        self._outer = lay
+        self._tight = False
         lay.addLayout(self._grid, 1)
         lay.addLayout(hbox(self.xf_left_label, self.crossfader, self.xf_right_label, 8, self.curve_segment, spacing=10))
         self._order: list[str] = []
@@ -315,17 +323,34 @@ class MixerWidget(QWidget):
         self._grid.addWidget(self.master_col, 0, len(letters))
         self.master_col.setFixedWidth(master_width or (130 if compact else 150))
         self._order = letters
+        self._tight = None       # re-evaluated (and re-applied to the strips) on the next resize
+        if self.height() > 0:
+            self._apply_tight()
 
-    METER_HEIGHTS = (110, 90, 72, 66)
+    METER_HEIGHTS = (110, 90, 72, 66, 56, 48)
+    TIGHT_BELOW = 330        # mixer height (1366x768 screens): smaller margins and gaps
+    TIGHT_BELOW_4 = 380      # the same with four channel strips
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
+        self._apply_tight()
         self._fit_master_column()
+
+    def _apply_tight(self):
+        tight = self.height() < (self.TIGHT_BELOW if len(self._order) <= 2 else self.TIGHT_BELOW_4)
+        if tight != self._tight:
+            self._tight = tight
+            m = 12 if tight else 20
+            self._outer.setContentsMargins(m, m, m, m)
+            self._outer.setSpacing(8 if tight else 14)
+            for strip in self.channel_strips.values():
+                strip.set_tight(tight)
 
     def _fit_master_column(self):
         """Short mixer (laptop screens): the master meters give height back so the PHONES knobs
         are not cut off at the bottom."""
-        avail = self.height() - 40 - 14 - 34      # margins, spacing, crossfader row
+        m = self._outer.contentsMargins()
+        avail = self.height() - m.top() - m.bottom() - self._outer.spacing() - 34   # crossfader row
         lay = self.master_col.layout()
         chosen = self.METER_HEIGHTS[-1]
         for bus in self.headphone_buses.values():

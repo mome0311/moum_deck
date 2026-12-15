@@ -85,9 +85,18 @@ def test_deck_numbers_fit_at_1366x768(qtbot, count, layout):
             dw.sync_tag.setText("MASTER" if deck_id == "2" else "SYNC → B")
             dw.sync_tag.setStyleSheet("padding:1px 8px; border:1px solid #000; border-radius:9px;")
             dw.sync_tag.show()
-            qtbot.wait(50)
-            for name in ("bpm_label", "remain_label", "sync_tag"):
-                w = getattr(dw, name)
+            names = ("bpm_label", "remain_label", "sync_tag")
+            widgets = [getattr(dw, name) for name in names]
+
+            def laid_out():
+                return all(w.width() >= w.sizeHint().width() - 1 for w in widgets)
+
+            # The layout pass after setText is queued; under load it can take longer than a fixed wait.
+            try:
+                qtbot.waitUntil(laid_out, timeout=2000)
+            except Exception:
+                pass
+            for name, w in zip(names, widgets):
                 assert not w.isHidden()
                 assert w.width() >= w.sizeHint().width() - 1, f"{count}/{layout} deck {deck_id}: {name} is cut"
             for cue in (dw.cue_button, dw.play_button):

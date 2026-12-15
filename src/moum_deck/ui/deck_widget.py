@@ -34,7 +34,7 @@ from .widgets import (
 
 VARIANTS = ("column", "column_compact", "row", "row_compact")
 # (min width, min height) per variant - below the design sizes, so smaller screens fit
-MIN_SIZE = {"column": (420, 340), "column_compact": (360, 176), "row": (820, 230), "row_compact": (780, 104)}
+MIN_SIZE = {"column": (420, 276), "column_compact": (360, 168), "row": (820, 230), "row_compact": (780, 104)}
 
 
 def format_time(seconds: float) -> str:
@@ -464,8 +464,9 @@ class DeckWidget(QWidget):
         narrow = w < (600 if self.variant == "column" else 1150)
         tight = w < (520 if self.variant == "column" else 1000)
         short = self.variant == "column" and h < 420
+        tiny = self.variant == "column" and h < 330      # 1366x768 screens: library keeps more rows
         row_d = max(44, min(88, (h - 84) // 2)) if self.variant == "row" else 0
-        state = (narrow, tight, short, row_d)
+        state = (narrow, tight, short, tiny, row_d)
         if state == self._density:
             return
         self._density = state
@@ -493,16 +494,28 @@ class DeckWidget(QWidget):
                 b._pad = 5 if narrow else (8 if seg is self.range_segment else 9)
                 b.updateGeometry()
         if self.variant == "column":
-            d = 64 if short else 84
-            self.cue_button.set_diameter(d, 13 if short else 15)
-            self.play_button.set_diameter(d, 13 if short else 15)
-            self.overview_waveform.setFixedHeight(34 if short else 48)
+            d = 50 if tiny else (64 if short else 84)
+            self.cue_button.set_diameter(d, 12 if tiny else (13 if short else 15))
+            self.play_button.set_diameter(d, 12 if tiny else (13 if short else 15))
+            self.overview_waveform.setFixedHeight(26 if tiny else (34 if short else 48))
+            lay = self._body.layout() if self._body is not None else None
+            if lay is not None:
+                m = 14 if tiny else 20
+                lay.setContentsMargins(m, m, m, m)
+                lay.setSpacing(6 if tiny else 10)
+            for pad in self.pad_buttons:
+                pad.setFixedHeight(32 if tiny else 40)
+            self._column_tp.setSpacing(6 if tiny else 12)
+            self.heading.set_px(18 if tiny else 22)
+            self.badge.set_size(36 if tiny else 44)
 
     def _apply_density_compact(self):
         """4-deck column cards below ~470 px (1366 px screens): the controller line and the key
-        tag give way, the jog wheel shrinks, so BPM / time / toggles are never cut."""
+        tag give way, the jog wheel shrinks, so BPM / time / toggles are never cut. Below ~200 px
+        of height the margins, gaps and pads tighten the same way."""
         narrow = self.width() < 470
-        state = ("compact", narrow)
+        trim = narrow or self.height() < 200
+        state = ("compact", narrow, trim)
         if state == self._density:
             return
         self._density = state
@@ -512,15 +525,15 @@ class DeckWidget(QWidget):
         self.jog_wheel.setMaximumWidth(72 if narrow else 184)
         lay = self._body.layout() if self._body is not None else None
         if lay is not None:
-            lay.setContentsMargins(*(8, 8, 8, 8) if narrow else (14, 14, 14, 14))
-            lay.setSpacing(10 if narrow else 14)
+            lay.setContentsMargins(*(8, 8, 8, 8) if trim else (14, 14, 14, 14))
+            lay.setSpacing(10 if trim else 14)
         right = getattr(self, "_compact_right", None)
         if right is not None:
-            right.setSpacing(4 if narrow else 7)
+            right.setSpacing(4 if trim else 7)
         for pad in self.pad_buttons:
-            pad.setFixedHeight(30 if narrow else 36)
+            pad.setFixedHeight(30 if trim else 36)
         for btn in (self.cue_button, self.play_button):
-            btn.set_diameter(34 if narrow else 38, 11, 32 if narrow else 36)
+            btn.set_diameter(34 if trim else 38, 11, 32 if trim else 36)
         for b in [*self.toggles]:
             b._pad = 6 if narrow else max(8, int(b._h * 0.45))
             b.updateGeometry()
@@ -615,6 +628,7 @@ class DeckWidget(QWidget):
         self.jog_wheel.setMaximumWidth(200)
         tp = QVBoxLayout()
         tp.setSpacing(12)
+        self._column_tp = tp
         tp.addStretch(1)
         tp.addWidget(self.cue_button)
         tp.addWidget(self.play_button)

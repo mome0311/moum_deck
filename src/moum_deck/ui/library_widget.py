@@ -724,6 +724,8 @@ class LibraryWidget(QWidget):
         lt = QVBoxLayout(self.list_tile)
         lt.setContentsMargins(20, 16, 20, 8)
         lt.setSpacing(8)
+        self._list_layout = lt
+        self._short = False
         self.analyze_all_button = Pill(tr("ANALYZE ALL"), height=30, px=11, variant="secondary")
         tip(self.analyze_all_button, tr("Analyse BPM / key / waveform of every track not analysed yet"))
         self.analyze_all_button.clicked.connect(lambda: self.analyze_all_requested.emit())
@@ -1202,6 +1204,27 @@ class LibraryWidget(QWidget):
             pill.setVisible(not self._detail_compact)
         where = tr("the USB drive") if source_label and source_label.upper().startswith("USB") else tr("this computer")
         self.portability_note.setText(tr("Cues, loops, grid and playlists for this track are saved on {where}.", where=where))
+
+    def height_for_rows(self, n: int) -> int:
+        """This widget's height that shows `n` full rows in the track list (as laid out now)."""
+        view = self.table.viewport().height()
+        chrome = (self.height() - view) if self.height() > 0 and view > 0 else 80
+        row = self.table.verticalHeader().defaultSectionSize()
+        return chrome + n * row
+
+    def set_short(self, short: bool):
+        """Short window (1366x768 laptops): a smaller heading row and margins so the list
+        keeps more rows. Nothing is hidden."""
+        if short == self._short:
+            return
+        self._short = short
+        self._list_layout.setContentsMargins(20, 8 if short else 16, 20, 4 if short else 8)
+        self._list_layout.setSpacing(6 if short else 8)
+        self.heading.set_px(16 if short else 20)
+        self.search_box.setFixedHeight(32 if short else 38)
+        self.search_box.setStyleSheet(
+            f"QLineEdit{{background:{theme.GROUND}; border:none; border-radius:{16 if short else 19}px; "
+            f"padding:0 16px; font-size:13px;}}")
 
     def set_full_view(self, on: bool):
         """Library view on / off: the pill shows the way back, the rows get a little taller."""

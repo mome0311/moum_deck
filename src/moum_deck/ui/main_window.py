@@ -373,6 +373,8 @@ class MainWindow(QMainWindow):
         self._lane_bpm: dict[str, object] = {}
         strip_layout = QVBoxLayout(self.wave_strip)
         strip_layout.setContentsMargins(20, 16, 20, 16)
+        self._strip_layout = strip_layout
+        self._strip_spacing = strip_layout.spacing()
         for deck_id in DECK_IDS:
             lane = _TrackDropLane()
             lane.row_dropped.connect(lambda r, d=deck_id: self._on_track_row_dropped(r, d))
@@ -482,14 +484,21 @@ class MainWindow(QMainWindow):
     def _lane_badge_size(self, strip_height: int) -> int:
         lanes = 4 if self.settings.deck_count == 4 else 2
         full = 28 if lanes == 4 else 36
-        lane_h = (strip_height - 32 - 8 * (lanes - 1)) / lanes      # 16 px margins top and bottom, lane gaps
-        return int(max(18, min(full, lane_h)))
+        m = self._strip_layout.contentsMargins()
+        gap = self._strip_layout.spacing()
+        lane_h = (strip_height - m.top() - m.bottom() - gap * (lanes - 1)) / lanes   # margins, lane gaps
+        return int(max(14, min(full, lane_h)))
 
     def _fit_lane_badges(self, strip_height: int):
         size = self._lane_badge_size(strip_height)
         for badge in self._lane_badges.values():
             if badge._size != size:
                 badge.set_size(size)
+        # thin lanes (4 decks on a short screen): the BPM beside the badge steps down with it
+        px = 14 if size >= 22 else (12 if size >= 17 else 10)
+        for bpm in self._lane_bpm.values():
+            if bpm.font().pixelSize() != px:
+                bpm.setFont(theme.font(px, 800))
 
     def _apply_layout(self):
         """(Re)arrange the shared parts for the current layout (columns/rows) and deck
@@ -525,11 +534,14 @@ class MainWindow(QMainWindow):
         top_layout = QVBoxLayout(top)
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.setSpacing(16)
+        self._outer_layout = outer
+        self._gap_layouts = [top_layout]
         if rows:
             mid = QHBoxLayout()
             mid.setSpacing(16)
             decks = QVBoxLayout()
             decks.setSpacing(16)
+            self._gap_layouts += [mid, decks]
             for deck_id in visible:
                 decks.addWidget(self.deck_widgets[deck_id], 1)
             mid.addLayout(decks, 1)
@@ -539,13 +551,14 @@ class MainWindow(QMainWindow):
             self.library_widget.setMinimumHeight(160)
             weights = (560, 376)
         else:
-            self.wave_strip.setMinimumHeight(80 if not four else 100)
             top_layout.addWidget(self.wave_strip, 200)
             mid = QHBoxLayout()
             mid.setSpacing(16)
+            self._gap_layouts.append(mid)
             for column in (["1", "3"], ["2", "4"]):
                 col = QVBoxLayout()
                 col.setSpacing(16)
+                self._gap_layouts.append(col)
                 for deck_id in column:
                     if deck_id in visible:
                         col.addWidget(self.deck_widgets[deck_id], 1)
@@ -565,6 +578,7 @@ class MainWindow(QMainWindow):
         self.library_widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._top = top
         self.library_splitter = LibrarySplitter(top, self.library_widget, weights)
+        self.library_splitter.default_min_library = lambda: self.library_widget.height_for_rows(self.LIBRARY_ROWS)
         self.library_splitter.set_library_height(self.settings.library_heights.get(self._library_height_key()))
         self.library_splitter.library_height_changed.connect(self._on_library_height_changed)
         self.library_splitter.reset_requested.connect(self._on_library_height_reset)
@@ -584,16 +598,48 @@ class MainWindow(QMainWindow):
         self._content = content
         self.deck_strip.set_visible_decks(visible)
         self._apply_library_view()
-        self.mixer_widget.setMinimumHeight(340)   # below its natural size: fits shorter screens
+        # below its natural size: fits shorter screens (it trims its meters / margins to fit)
+        self.mixer_widget.setMinimumHeight(276 if not rows and not four else 340)
         self.header.set_mode(self.settings.deck_count, self.settings.ui_layout)
+        self._short_screen = None
+        self._apply_short_screen()
         for key, action in getattr(self, "deck_layout_actions", {}).items():
             action.setChecked(key == str(self.settings.deck_count))
 
+    # below this window height (1366x768 and other laptop screens) the gaps, the header and
+    # the strip margins tighten so the library keeps more rows
+    SHORT_HEIGHT = 800
+    LIBRARY_ROWS = 5         # rows the library keeps by default when the decks can spare the height
+
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
-        # the 104px design header only when there is height to spare
         if hasattr(self, "header"):
-            self.header.setFixedHeight(104 if self.height() >= 1000 else 76)
+            self._apply_short_screen()
+
+    def _apply_short_screen(self):
+        h = self.height()
+        # the 104px design header only when there is height to spare
+        self.header.setFixedHeight(104 if h >= 1000 else (56 if h < self.SHORT_HEIGHT else 76))
+        short = h < self.SHORT_HEIGHT
+        if short == getattr(self, "_short_screen", None):
+            return
+        self._short_screen = short
+        gap = 10 if short else 16
+        outer = getattr(self, "_outer_layout", None)
+        if outer is not None:
+            outer.setContentsMargins(24, 0, 24, 8 if short else 24)
+            outer.setSpacing(gap)
+        for lay in getattr(self, "_gap_layouts", []):
+            lay.setSpacing(gap)
+        v = 8 if short else 16
+        self._strip_layout.setContentsMargins(20, v, 20, v)
+        # thinner margins give the lanes the height back: a short strip's lanes are still
+        # taller than the full-size strip's were
+        four = self.settings.deck_count == 4
+        self.wave_strip.setMinimumHeight((88 if four else 60) if short else (100 if four else 80))
+        self._strip_layout.setSpacing(4 if short else self._strip_spacing)
+        self._fit_lane_badges(self.wave_strip.height() or 999)
+        self.library_widget.set_short(short)
 
     ZOOM_STEPS = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128]
 
