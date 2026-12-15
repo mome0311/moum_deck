@@ -581,7 +581,7 @@ class _Structure:
     offset: float            # time of frame 0's centre
     low_on: np.ndarray       # kick-band (30-150 Hz) onset strength per frame
     mid_on: np.ndarray       # snare-band (250-2700 Hz) onset strength per frame
-    sub_on: np.ndarray       # sub band (30-90 Hz, longer frames) onset strength per frame: kicks, not snare bodies
+    sub_on: np.ndarray       # sub band (30-90 Hz, longer frames) amplitude rise per frame, 1 = a strong kick
     loud: np.ndarray         # log energy per frame
     chroma_rate: float
     chroma_offset: float
@@ -606,7 +606,11 @@ def _sub_onsets(x: np.ndarray, nframes: int, rate: float) -> np.ndarray:
         t = min(nframes, s + 4096)
         frames = np.lib.stride_tricks.sliding_window_view(xp[s * _ST_H:(t - 1) * _ST_H + _SUB_F], _SUB_F)[::_ST_H] * win
         e[s:t] = (np.abs(np.fft.rfft(frames, axis=1)) ** 2)[:, band].sum(axis=1)
-    return np.maximum(np.diff(np.log1p(1e3 * e), prepend=0.0), 0.0)
+    # the rise of the band's amplitude, in units of the track's strong kicks - not a ratio to the
+    # previous frame: a quiet floor under a snare's noise would make that ratio as large as a kick's
+    rise = np.maximum(np.diff(np.sqrt(e), prepend=0.0), 0.0)
+    top = float(np.percentile(rise, 99.0)) if rise.size else 0.0
+    return rise / top if top > 0 else rise
 
 
 def _structure_features(samples: np.ndarray, samplerate: int) -> _Structure | None:
