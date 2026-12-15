@@ -61,6 +61,20 @@ def test_tempo_octave(make, bpm):
     assert _beat_err_ms(grid, truth) < 8.0
 
 
+@pytest.mark.xfail(strict=False, reason="known weakness: about 8 % of synthetic trap seeds (78-84 BPM) come out "
+                   "at twice the tempo (the grid lines are right, every other one is missing); the real "
+                   "song 'Royalty' is read at 80. Kept visible, not hidden by choosing other seeds.")
+@pytest.mark.parametrize("make, bpm", [
+    (lambda: gc.trap(bpm=78.0, seed=95), 78.0),
+    (lambda: gc.trap(bpm=80.0, seed=93), 80.0),
+    (lambda: gc.trap(bpm=80.0, seed=98), 80.0),
+    (lambda: gc.trap(bpm=82.0, seed=98), 82.0),
+])
+def test_tempo_octave_trap_known_weak_seeds(make, bpm):
+    x, sr, truth = make()
+    assert abs(analyse_beat_grid(x, sr).bpm - bpm) / bpm < 0.005
+
+
 @pytest.mark.parametrize("make", [
     lambda: gc.house_pickup(),                             # starts on beat 4
     lambda: gc.house(bpm=122.0, seed=31, intro_bars=8, pickup=1, start=0.4),
