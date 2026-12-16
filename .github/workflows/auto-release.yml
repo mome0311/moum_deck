@@ -113,7 +113,11 @@ jobs:
         run: |
           set -euo pipefail
           awk -v v="$VERSION" '
-            /^## / { if (on) exit; if (index($0, "## " v) == 1) { on = 1; next } }
+            /^## / {
+              if (on) exit
+              # exactly this version: "## 2.3.1" must not match "## 2.3.10"
+              if (index($0, "## " v) == 1 && substr($0, length("## " v) + 1, 1) !~ /[0-9.]/) { on = 1; next }
+            }
             on { print }
           ' CHANGELOG.md > notes.md
           sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' notes.md      # trailing blank lines
