@@ -16,84 +16,16 @@ on:
     paths:
       - "packaging/macos/**"
       - ".github/workflows/build-mac.yml"
+      - ".github/workflows/mac-build.yml"
       - "requirements.txt"
   workflow_dispatch:
-  workflow_call:      # auto-release.yml builds with these jobs (artifacts stay in that run)
 
 permissions:
   contents: read
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15-intel
-            arch: intel
-            uv_platform: x86_64-apple-darwin
-            min_macos: "12.0"
-          - runner: macos-14
-            arch: arm64
-            uv_platform: aarch64-apple-darwin
-            # scipy's arm64 wheels contain binaries built for macOS 12.3 (their tag says 12.0)
-            min_macos: "12.3"
-    runs-on: ${{ matrix.runner }}
-    env:
-      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.min_macos }}
-      MOUM_MIN_MACOS: ${{ matrix.min_macos }}
-      QT_QPA_PLATFORM: offscreen
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Check the tag matches the app version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          app_version="$(sed -n 's/^__version__ *= *"\(.*\)"/\1/p' src/moum_deck/__init__.py)"
-          if [ "v$app_version" != "$GITHUB_REF_NAME" ]; then
-            echo "tag $GITHUB_REF_NAME does not match __version__ $app_version" >&2
-            exit 1
-          fi
-
-      # pip would pick the wheels made for the runner's own macOS (numpy / scipy have
-      # macOS 14+ only builds), which do not load on macOS 12. uv resolves for the target
-      # platform with MACOSX_DEPLOYMENT_TARGET (12.0) as the minimum instead.
-      - name: Install dependencies (wheels that run on macOS 12)
-        run: |
-          python -m pip install uv==0.13.0
-          python -m uv pip install --system --python-platform "${{ matrix.uv_platform }}" \
-            -r requirements.txt pyinstaller==6.22.3
-
-      - name: macOS tests
-        run: PYTHONPATH=tests python -m pytest -q -p silent_audio_plugin tests/test_mac_platform.py
-
-      - name: Build app and dmg
-        run: packaging/macos/build_mac.sh python
-
-      - name: Start the built app (headless, 30 s)
-        run: |
-          export MOUM_DECK_APP_DATA_DIR="$RUNNER_TEMP/appdata"
-          mkdir -p "$MOUM_DECK_APP_DATA_DIR"
-          set +e
-          perl -e 'alarm 30; exec {$ARGV[0]} @ARGV' "packaging/macos/dist/moum deck.app/Contents/MacOS/moum deck"
-          status=$?
-          set -e
-          # 142 = still running when the 30 s alarm fired: the app started and stayed up
-          if [ "$status" -ne 142 ]; then
-            echo "the app exited early (status $status)" >&2
-            exit 1
-          fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mac-${{ matrix.arch }}
-          path: packaging/macos/dist/*.dmg
-          retention-days: 7
-          if-no-files-found: error
+    uses: ./.github/workflows/mac-build.yml
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

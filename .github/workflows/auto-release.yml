@@ -4,11 +4,12 @@
 # workflow does it with GITHUB_TOKEN. On every push to main:
 #   1. prepare:  reads __version__; stops quietly when the tag v<version> exists or that release is
 #                already published; FAILS when CHANGELOG.md has no "## <version>" section.
-#   2. build:    the Windows installer and both macOS dmgs, built by build-windows.yml / build-mac.yml
-#                (called as reusable workflows: a tag made with GITHUB_TOKEN starts no other workflow,
-#                so building and publishing have to happen in this one run).
-#   3. release:  creates the tag v<version> on the pushed commit, a release with the CHANGELOG section
-#                as its notes, attaches Setup.exe and the dmgs, then publishes it (never left as a draft).
+#   2. build:    the Windows installer and both macOS dmgs, built by the build-only reusable workflows
+#                windows-build.yml / mac-build.yml (a tag made with GITHUB_TOKEN starts no other workflow,
+#                so building and publishing have to happen in this one run; those files need only read access).
+#   3. release:  a draft release for v<version> on the pushed commit (target_commitish) with the CHANGELOG
+#                section as notes, Setup.exe and the dmgs attached, then published: GitHub makes the tag at
+#                that moment, so a failure before it leaves a draft (reused by the next run) and no tag.
 # The existing path - pushing a tag by hand - still works (build-windows.yml / build-mac.yml make a
 # draft for it); the tag-exists check below keeps the two from racing.
 name: auto-release
@@ -76,12 +77,12 @@ jobs:
   build-windows:
     needs: prepare
     if: needs.prepare.outputs.publish == 'true'
-    uses: ./.github/workflows/build-windows.yml
+    uses: ./.github/workflows/windows-build.yml
 
   build-mac:
     needs: prepare
     if: needs.prepare.outputs.publish == 'true'
-    uses: ./.github/workflows/build-mac.yml
+    uses: ./.github/workflows/mac-build.yml
 
   release:
     needs: [prepare, build-windows, build-mac]
@@ -119,16 +120,22 @@ jobs:
           [ -s notes.md ] || { echo "::error::the CHANGELOG section of $VERSION is empty"; exit 1; }
           cat notes.md
 
-      - name: Tag, attach, publish
+      - name: Draft, attach, publish (GitHub makes the tag when it publishes)
         run: |
           set -euo pipefail
           tag="v$VERSION"
-          # the tag on the commit that was built (a lightweight tag, like the hand-made ones)
-          gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
-          # a draft with the notes first: attach-to-draft-release.sh finds it by its tag name
-          id=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" -f name="moum deck $VERSION" \
-                 -F draft=true -F body=@notes.md --jq .id)
+          # a draft left by an earlier failed run is reused (notes and commit refreshed), not duplicated
+          id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+                 --jq ".[] | select(.tag_name == \"$tag\" and .draft == true) | .id" | sed -n 1p)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GH_REPO/releases/$id" -f name="moum deck $VERSION" \
+              -f target_commitish="$GITHUB_SHA" -F body=@notes.md > /dev/null
+          else
+            id=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" -f name="moum deck $VERSION" \
+                   -f target_commitish="$GITHUB_SHA" -F draft=true -F body=@notes.md --jq .id)
+          fi
           echo "draft release id: $id"
           bash .github/scripts/attach-to-draft-release.sh "$tag" assets/*-Setup.exe assets/*.dmg
-          # publish only now that every file is on it: the app's update check sees only published releases
-          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -F make_latest=true --jq .html_url
+          # publish only now that every file is on it (the app's update check sees only published
+          # releases); the tag v$VERSION is created on $GITHUB_SHA by this call
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq .html_url

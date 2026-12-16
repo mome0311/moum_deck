@@ -16,43 +16,16 @@ on:
     paths:
       - "packaging/windows/**"
       - ".github/workflows/build-windows.yml"
+      - ".github/workflows/windows-build.yml"
       - "requirements.txt"
   workflow_dispatch:
-  workflow_call:      # auto-release.yml builds with these jobs (artifacts stay in that run)
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      # must be the X.Y of [python] version in installer.toml (the script checks)
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install Inno Setup when the runner has none
-        shell: pwsh
-        run: |
-          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-
-      - name: Build the installer
-        shell: pwsh
-        run: |
-          $tagArgs = @()
-          if ($env:GITHUB_REF -like "refs/tags/v*") { $tagArgs = @("--tag", $env:GITHUB_REF_NAME) }
-          python packaging/windows/build_installer.py @tagArgs
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-installer
-          path: dist/*-Setup.exe
-          retention-days: 7
-          if-no-files-found: error
+    uses: ./.github/workflows/windows-build.yml
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
