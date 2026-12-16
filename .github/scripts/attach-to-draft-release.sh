@@ -13,8 +13,13 @@ tag="$1"; shift
 # Look the tag up in the release list, not with "gh release view <tag>" / GET
 # releases/tags/{tag}: that endpoint only returns published releases, so a draft made by an
 # earlier run would be missed and a second draft created. The list includes drafts.
-id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
-       --jq ".[] | select(.tag_name == \"$tag\") | .id" | sed -n 1p)   # sed reads all input: no SIGPIPE
+# RELEASE_ID (optional): the release to use, when the caller has just made it. The list below can
+# lag behind a release created a moment ago, and then a second draft would be made.
+id="${RELEASE_ID:-}"
+if [ -z "$id" ]; then
+  id=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+         --jq ".[] | select(.tag_name == \"$tag\") | .id" | sed -n 1p)   # sed reads all input: no SIGPIPE
+fi
 if [ -z "$id" ]; then
   id=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" -f name="$tag" -F draft=true \
          -f body="Draft with the builds attached. Add the release notes, then publish." --jq .id)

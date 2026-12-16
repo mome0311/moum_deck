@@ -139,7 +139,10 @@ jobs:
                    -f target_commitish="$GITHUB_SHA" -F draft=true -F body=@notes.md --jq .id)
           fi
           echo "draft release id: $id"
-          bash .github/scripts/attach-to-draft-release.sh "$tag" assets/*-Setup.exe assets/*.dmg
+          RELEASE_ID="$id" bash .github/scripts/attach-to-draft-release.sh "$tag" assets/*-Setup.exe assets/*.dmg
+          # never publish a release that is missing a file (the app offers a published release as an update)
+          n=$(gh api "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq 'length')
+          [ "$n" -eq 3 ] || { echo "::error::release $id has $n files, expected 3 (Setup.exe and two dmgs): not publishing"; exit 1; }
           # publish only now that every file is on it (the app's update check sees only published
           # releases); the tag v$VERSION is created on $GITHUB_SHA by this call
           gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq .html_url
