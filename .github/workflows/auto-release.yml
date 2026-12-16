@@ -1,0 +1,134 @@
+# Publishes a release when main gets a version that has none yet.
+#
+# The cloud sessions that develop moum deck cannot push tags or publish releases (403), so this
+# workflow does it with GITHUB_TOKEN. On every push to main:
+#   1. prepare:  reads __version__; stops quietly when the tag v<version> exists or that release is
+#                already published; FAILS when CHANGELOG.md has no "## <version>" section.
+#   2. build:    the Windows installer and both macOS dmgs, built by build-windows.yml / build-mac.yml
+#                (called as reusable workflows: a tag made with GITHUB_TOKEN starts no other workflow,
+#                so building and publishing have to happen in this one run).
+#   3. release:  creates the tag v<version> on the pushed commit, a release with the CHANGELOG section
+#                as its notes, attaches Setup.exe and the dmgs, then publishes it (never left as a draft).
+# The existing path - pushing a tag by hand - still works (build-windows.yml / build-mac.yml make a
+# draft for it); the tag-exists check below keeps the two from racing.
+name: auto-release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# one release at a time, never cancelled half way
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+      version: ${{ steps.check.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Is there something to release?
+        id: check
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^__version__ *= *"\(.*\)"/\1/p' src/moum_deck/__init__.py)"
+          if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::cannot read a version X.Y.Z from src/moum_deck/__init__.py (got '$version')"
+            exit 1
+          fi
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          # the tag (made by hand, or by an earlier run) -> nothing to do
+          if [ -n "$(git ls-remote --tags origin "refs/tags/$tag")" ]; then
+            echo "tag $tag exists: nothing to release"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # a published release of that name (tag deleted later?) -> nothing to do. Drafts do not count.
+          published=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$tag\" and .draft == false) | .id" | sed -n 1p)
+          if [ -n "$published" ]; then
+            echo "release $tag is already published: nothing to release"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # the notes: the CHANGELOG section of this version. No section -> fail, publish nothing.
+          if ! grep -Eq "^## ${version//./\\.}([^0-9.]|$)" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## $version' section: add it (the release notes) before releasing"
+            exit 1
+          fi
+          echo "$tag has no release yet: building and publishing it"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  build-windows:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/build-windows.yml
+
+  build-mac:
+    needs: prepare
+    if: needs.prepare.outputs.publish == 'true'
+    uses: ./.github/workflows/build-mac.yml
+
+  release:
+    needs: [prepare, build-windows, build-mac]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Check the files
+        run: |
+          set -euo pipefail
+          ls -lR assets
+          [ "$(ls assets/*-Setup.exe | wc -l)" -eq 1 ] || { echo "::error::expected one Setup.exe"; exit 1; }
+          [ "$(ls assets/*.dmg | wc -l)" -eq 2 ] || { echo "::error::expected two dmgs (Intel and Apple Silicon)"; exit 1; }
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          set -euo pipefail
+          awk -v v="$VERSION" '
+            /^## / { if (on) exit; if (index($0, "## " v) == 1) { on = 1; next } }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          sed -i -e :a -e '/^\n*$/{$d;N;ba' -e '}' notes.md      # trailing blank lines
+          [ -s notes.md ] || { echo "::error::the CHANGELOG section of $VERSION is empty"; exit 1; }
+          cat notes.md
+
+      - name: Tag, attach, publish
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          # the tag on the commit that was built (a lightweight tag, like the hand-made ones)
+          gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" > /dev/null
+          # a draft with the notes first: attach-to-draft-release.sh finds it by its tag name
+          id=$(gh api -X POST "repos/$GH_REPO/releases" -f tag_name="$tag" -f name="moum deck $VERSION" \
+                 -F draft=true -F body=@notes.md --jq .id)
+          echo "draft release id: $id"
+          bash .github/scripts/attach-to-draft-release.sh "$tag" assets/*-Setup.exe assets/*.dmg
+          # publish only now that every file is on it: the app's update check sees only published releases
+          gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -F make_latest=true --jq .html_url

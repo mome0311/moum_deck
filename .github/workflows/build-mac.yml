@@ -18,6 +18,7 @@ on:
       - ".github/workflows/build-mac.yml"
       - "requirements.txt"
   workflow_dispatch:
+  workflow_call:      # auto-release.yml builds with these jobs (artifacts stay in that run)
 
 permissions:
   contents: read
