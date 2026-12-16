@@ -34,7 +34,7 @@ from .widgets import (
 
 VARIANTS = ("column", "column_compact", "row", "row_compact")
 # (min width, min height) per variant - below the design sizes, so smaller screens fit
-MIN_SIZE = {"column": (420, 276), "column_compact": (360, 168), "row": (700, 196), "row_compact": (700, 96)}
+MIN_SIZE = {"column": (420, 276), "column_compact": (360, 168), "row": (700, 168), "row_compact": (700, 96)}
 
 
 def format_time(seconds: float) -> str:
@@ -554,8 +554,8 @@ class DeckWidget(QWidget):
         self.heading.set_px(18 if short else 22)
         self.bpm_label.setFont(theme.font(20 if short else 22, 800))
         self.remain_label.setFont(theme.font(18 if short else 20, 800))
-        for pad in self.pad_buttons:
-            pad.setFixedHeight(34 if short else 40)
+        for pad in self.pad_buttons:      # two pad rows must fit the card, down to MIN_SIZE["row"]
+            pad.setFixedHeight(28 if short and self.height() < 190 else (34 if short else 40))
 
     def _apply_density_compact(self):
         """4-deck column cards below ~470 px (1366 px screens): the controller line and the key

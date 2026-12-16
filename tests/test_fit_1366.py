@@ -54,6 +54,21 @@ def test_two_decks_fit_a_1366x768_screen_and_show_five_library_rows(qtbot):
         _close(w)
 
 
+def test_two_decks_in_rows_show_five_library_rows_on_a_1366x768_screen(qtbot):
+    w = _window(qtbot, 2, "rows", (1366, 700))
+    try:
+        assert w.minimumSizeHint().height() <= 700
+        assert w.height() == 700
+        assert _rows(w) >= 5.0, f"{_rows(w):.1f} rows"
+        for dw in (w.deck_widgets["1"], w.deck_widgets["2"]):
+            for pad in dw.pad_buttons:
+                assert pad.mapTo(dw, pad.rect().bottomRight()).y() <= dw.height(), "a pad below its card"
+            assert dw.play_button.mapTo(dw, dw.play_button.rect().bottomRight()).y() <= dw.height()
+            assert dw.pad_buttons[4].geometry().top() >= dw.pad_buttons[0].geometry().bottom(), "pad rows overlap"
+    finally:
+        _close(w)
+
+
 def test_four_decks_fit_the_screen_with_the_taskbar(qtbot):
     w = _window(qtbot, 4, "columns", (1366, 700))
     try:
