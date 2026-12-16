@@ -18,7 +18,7 @@ jobs:
             arch: intel
             uv_platform: x86_64-apple-darwin
             min_macos: "12.0"
-          - runner: macos-14
+          - runner: macos-15
             arch: arm64
             uv_platform: aarch64-apple-darwin
             # scipy's arm64 wheels contain binaries built for macOS 12.3 (their tag says 12.0)
