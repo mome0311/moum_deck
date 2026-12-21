@@ -579,6 +579,7 @@ class PartnerService:
                 pass
             if self._audio is not None:
                 self._audio.mode = "off"
+                self._audio.deck_mode = False
                 self._audio.stop_all()
                 self._peer_listen = None
                 self._emit("audio_mode", mode="off")
@@ -613,6 +614,8 @@ class PartnerService:
             return
         with self._audio_lock:
             self._peer_listen = (link.peer_ip, port)
+            if self._audio is not None:
+                self._audio.deck_mode = data.get("decks") is True       # an older partner does not say: it gets the master
             if self._audio is not None and self._audio.mode == "send":
                 self._audio.start_sending(self._peer_listen, link.audio_key)
             mode = self._audio.mode if self._audio else "off"
@@ -622,6 +625,7 @@ class PartnerService:
         with self._audio_lock:
             self._peer_listen = None
             if self._audio is not None:
+                self._audio.deck_mode = False
                 self._audio.stop_sending()
             mode = self._audio.mode if self._audio else "off"
         self._emit("audio_mode", mode=mode)
@@ -643,7 +647,7 @@ class PartnerService:
                 audio.stop_sending()
             if mode == "receive" and old != "receive":
                 port = audio.start_receiving(link.audio_key, link.peer_ip or None)
-                self._send(link, "audio_listen", {"port": port})
+                self._send(link, "audio_listen", {"port": port, "decks": True})
             if mode == "send" and self._peer_listen is not None:
                 audio.start_sending(self._peer_listen, link.audio_key)
         self._emit("audio_mode", mode=mode)

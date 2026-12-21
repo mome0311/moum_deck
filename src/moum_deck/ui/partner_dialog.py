@@ -65,8 +65,8 @@ class PartnerDialog(QDialog):
         self.audio_buttons: dict[str, QRadioButton] = {}
         self._setting_audio = True                 # building: the first toggle is not the user's
         group = QButtonGroup(self)
-        for key, text in (("off", tr("Off")), ("send", tr("Send my audio to the partner")),
-                          ("receive", tr("Receive the partner's audio (mixed into my output)"))):
+        for key, text in (("off", tr("Off")), ("send", tr("Send my decks to the partner")),
+                          ("receive", tr("Receive the partner's decks (as mixer channels)"))):
             radio = QRadioButton(text)
             group.addButton(radio)
             self.audio_buttons[key] = radio

@@ -1,7 +1,8 @@
 """Partner PC audio (P2): packets, the jitter buffer (order, loss, clock drift, sample-rate change),
-the mixer's REMOTE input, and the whole path over loopback UDP / between two paired services."""
+the partner's decks as mixer channels, and the whole path over loopback UDP / between two paired services."""
 import math
 import random
+import socket
 import time
 
 import numpy as np
@@ -10,6 +11,7 @@ import pytest
 from moum_deck.audio.engine import Mixer
 from moum_deck.partner import audio as pa
 from moum_deck.partner import protocol as pr
+from moum_deck.partner.protocol import ProtocolError
 
 KEY = b"k" * 32
 
@@ -276,50 +278,94 @@ def test_other_sample_rates_are_converted_to_the_local_rate():
     assert peak2 == pytest.approx(1000, abs=8)
 
 
-# ---- the mixer's REMOTE input ------------------------------------------------------------------------
+# ---- the partner's decks as mixer channels ------------------------------------------------------------------------
 class _Remote:
-    def __init__(self, level):
-        self.level = level
-        self.active = True
+    """What the mixer asks for the partner's audio: a buffer per channel (here: a constant level, live or not)."""
+
+    def __init__(self, levels):
+        self.levels = dict(levels)
+        self.live = True
         self.reads = 0
 
-    def read(self, n):
-        self.reads += 1
-        return np.full((n, 2), self.level, dtype=np.float32)
+    def jitter_for(self, channel):
+        outer = self
+
+        class Buf:
+            def is_live(self, now=None, idle=2.0):
+                return outer.live
+
+            def read(self, n):
+                outer.reads += 1
+                return np.full((n, 2), outer.levels[channel], dtype=np.float32)
+
+        return Buf()
 
 
-def test_remote_audio_is_added_to_the_master_and_obeys_level_and_mute():
+def test_a_partner_channel_is_a_mixer_channel_with_fader_gain_and_mute():
     m = Mixer(["1", "2"])
     m.limiter_enabled = False
+    m.remote = _Remote({1: 0.5})
     base, _ = m.tick(512)
-    assert not base.any()
-    m.remote = _Remote(0.5)
-    m.remote_volume = 0.5
+    assert not base.any()                                                              # no channel added yet: nothing read
+    assert m.remote.reads == 0
+    strip = m.add_remote_channel(1)
+    assert m.add_remote_channel(1) is strip and list(m.remote_channels) == ["P1"]
+    strip.volume = 1.0
     master, _ = m.tick(512)
-    assert np.allclose(master, 0.25 * m.master_gain)
-    m.remote_muted = True
-    assert not m.tick(512)[0].any()
-    m.remote_muted = False
-    m.remote.active = False
-    assert not m.tick(512)[0].any()                                                   # not receiving: nothing is read
+    assert np.allclose(master, 0.5 * m.master_gain, atol=0.01)
+    strip.volume = 0.5
+    assert np.allclose(m.tick(512)[0], 0.25 * m.master_gain, atol=0.01)
+    strip.volume = 0.0
+    assert not m.tick(512)[0].any()                                                    # fader down: silent
+    strip.volume = 1.0
+    strip.deck.trim_gain = 0.5                                                         # the GAIN knob
+    assert np.allclose(m.tick(512)[0], 0.25 * m.master_gain, atol=0.01)
+    strip.deck.trim_gain = 1.0
+    m.remote.live = False
+    assert not m.tick(512)[0].any()                                                    # no packets lately: nothing mixed
+    m.clear_remote_channels()
+    m.remote.live = True
     reads = m.remote.reads
     m.tick(512)
-    assert m.remote.reads == reads
+    assert m.remote.reads == reads and not m.remote_channels
 
 
-def test_remote_audio_goes_to_the_headphones_only_when_cued():
+def test_a_partner_channel_obeys_the_eq_the_crossfader_and_the_cue():
+    from moum_deck.audio.engine import XfaderAssign
     m = Mixer(["1", "2"])
     m.limiter_enabled = False
+    m.remote = _Remote({1: 0.3, 2: 0.3})
+    p1, p2 = m.add_remote_channel(1), m.add_remote_channel(2)
+    p1.volume = p2.volume = 1.0
+    assert np.allclose(m.tick(512)[0], 0.6 * m.master_gain, atol=0.02)
+    # crossfader: P1 on side A, P2 on side B; all the way to A silences P2 and keeps P1
+    p1.xfader_assign, p2.xfader_assign = XfaderAssign.A, XfaderAssign.B
+    for channel in m.channels.values():
+        m.crossfader_positions[channel.pair_id] = -1.0
+    assert np.allclose(m.tick(512)[0], 0.3 * m.master_gain, atol=0.02)
+    m.crossfader_positions[m._main_pair()] = 1.0
+    assert np.allclose(m.tick(512)[0], 0.3 * m.master_gain, atol=0.02)                 # now P2 alone
+    p1.xfader_assign = p2.xfader_assign = XfaderAssign.THRU
+    # EQ: a constant (DC) level has no highs, so the HIGH kill leaves it, the LOW kill removes it
+    p1.deck.eq.low_gain = -1.0
+    p1.deck.eq.update()
+    for _ in range(40):
+        master, _ = m.tick(512)
+    assert master[-1, 0] < 0.45 * m.master_gain
+    # CUE: only a cued channel reaches the headphones (cue-only mix)
     bus = m.add_cue_bus("c1")
-    bus.mix = 0.0                                                                      # cue only
-    bus.volume = 1.0
-    m.remote = _Remote(0.4)
-    m.remote_muted = True                                                              # muted in the master ...
-    _, cues = m.tick(512)
-    assert not cues["c1"].any()
-    m.remote_cue = True                                                                # ... but cued: heard in the phones
-    _, cues = m.tick(512)
-    assert np.allclose(cues["c1"], 0.4)
+    bus.mix, bus.volume = 0.0, 1.0
+    p1.deck.eq.low_gain = 0.0
+    p1.deck.eq.update()
+    p2.volume = 0.0
+    for _ in range(40):
+        _, cues = m.tick(512)
+    assert not cues["c1"][-256:].any()
+    p2.cue_controllers.add("c1")                                                       # cued even with the fader down
+    p2.volume = 0.0
+    for _ in range(40):
+        _, cues = m.tick(512)
+    assert np.allclose(cues["c1"][-256:], 0.3, atol=0.02)
 
 
 def test_engine_hands_its_master_to_the_partner_sender_and_can_silence_its_speakers():
@@ -497,10 +543,12 @@ def test_one_pcs_master_arrives_in_the_other_pcs_mix():
         mixer = Mixer(["1", "2"])
         mixer.limiter_enabled = False
         mixer.remote = b.audio                                                             # Bob's mixer takes Alice's audio
-        mixer.remote_volume = 1.0
+        mixer.add_remote_channel(0).volume = 1.0                                           # an older partner: its master
         a.service.set_audio_mode("send")
         b.service.set_audio_mode("receive")
         assert wait_for2(lambda: a.audio.sender is not None)
+        assert a.audio.deck_mode                                                           # Bob said he takes decks one by one
+        a.audio.deck_mode = False                                                          # (this test sends the master)
         heard = []
         played = 0
         start = time.monotonic()
@@ -522,28 +570,15 @@ def test_one_pcs_master_arrives_in_the_other_pcs_mix():
 
 
 # ---- the screens -------------------------------------------------------------------------------------------
-def test_remote_controls_in_the_partner_band_show_only_while_receiving(qtbot):
+def test_the_partner_band_has_no_remote_slider_any_more(qtbot):
     from moum_deck.ui.partner_strip import PartnerStrip
     strip = PartnerStrip()
     qtbot.addWidget(strip)
     strip.resize(1400, 60)
     strip.show()
     strip.set_link("Bob PC")
-    assert not strip.volume.isVisible() and not strip.mute.isVisible()
-    got = {}
-    strip.remote_volume_changed.connect(lambda v: got.setdefault("v", v))
-    strip.remote_muted_changed.connect(lambda m: got.setdefault("m", m))
-    strip.remote_cue_changed.connect(lambda c: got.setdefault("c", c))
-    strip.set_receiving(True)
-    assert strip.volume.isVisible() and strip.mute.isVisible() and strip.cue.isVisible()
-    assert strip.volume.x() > 800 and strip.cue.x() + strip.cue.width() < strip.width()   # at the right, inside the band
-    strip.volume.setValue(35)
-    strip.mute.click()
-    strip.cue.click()
-    assert got == {"v": 0.35, "m": True, "c": True}
+    assert not hasattr(strip, "volume") and not hasattr(strip, "mute") and not hasattr(strip, "set_receiving")
     strip.grab()
-    strip.set_receiving(False)
-    assert not strip.volume.isVisible()
 
 
 def test_dialog_audio_choice_is_reported_and_only_possible_while_connected(qtbot):
@@ -574,22 +609,53 @@ def test_main_window_wires_the_partner_audio_into_the_engine_and_the_mixer(qtbot
     from moum_deck.ui.main_window import MainWindow
     w = MainWindow()
     try:
+        w.show()
         assert w.audio_engine.partner_audio is w._partner_audio and w.audio_engine.mixer.remote is w._partner_audio
-        w.partner_strip.volume.setValue(55)
-        w.partner_strip.mute.setChecked(True)
-        w.partner_strip.cue.setChecked(True)
-        mixer = w.audio_engine.mixer
-        assert (mixer.remote_volume, mixer.remote_muted, mixer.remote_cue) == (0.55, True, True)
         w._on_partner_silence(True)
         assert w._partner_audio.silence_speakers is True and AppSettings.load().partner_silence_speakers is True
         assert w._partner_audio_text() == ""                                                  # nothing going on
         w._partner_audio.mode = "receive"
         assert "Waiting" in w._partner_audio_text()
+        # the partner's decks arrive: one strip each, to the right of ours, with the same controls
+        audio, mixer = w._partner_audio, w.audio_engine.mixer
+        audio.receiver = object()                                                              # "receiving" (no sockets here)
+        for channel in (1, 2):
+            audio.jitter_for(channel).write_packet(7, 0, 44100, np.zeros((256, 2), dtype=np.float32))
+        assert audio.channels() == [1, 2]
+        two = w.mixer_widget.width()
         w._on_partner_event({"type": "audio_mode", "mode": "receive"})
-        assert w.partner_strip.receiving
+        assert list(mixer.remote_channels) == ["P1", "P2"] and w.mixer_widget.remote_keys == ["P1", "P2"]
+        strip = w.mixer_widget.channel_strips["P1"]
+        assert strip.isVisible() and strip.xf_button is not None and strip.badge.letter == "PA"
+        assert w.mixer_widget.channel_strips["P2"].badge.letter == "PB"
+        assert not w.mixer_widget.channel_strips["A"].remote and w.mixer_widget.channel_strips["A"].xf_button is None
+        # the on-screen controls drive the partner's channel
+        strip.volume_changed.emit(0.3)
+        strip.gain_changed.emit(0.25)
+        strip.eq_low_changed.emit(-0.5)
+        strip.filter_changed.emit(0.4)
+        strip.pfl_button.setChecked(True)
+        strip.xf_button.click()
+        ch = mixer.remote_channels["P1"]
+        assert ch.volume == 0.3 and ch.deck.trim_gain == 0.5 and ch.deck.eq.low_gain == -0.5
+        assert ch.deck.filter.position == 0.4 and ch.cue_controllers
+        assert ch.xfader_assign.name == "A" and strip.xf_button.text() == "XF A"
+        strip.xf_button.click()
+        assert ch.xfader_assign.name == "B"
+        strip.xf_button.click()
+        assert ch.xfader_assign.name == "THRU" and strip.xf_button.text() == "XF –"
+        w._sync_mixer_from_engine(["1", "2"])                                                  # and the engine moves the strip
+        ch.volume = 0.9
+        w._sync_mixer_from_engine(["1", "2"])
+        assert abs(strip.volume.value() - 0.9) < 0.01
+        # receiving stops: the strips go, the mixer is as before
+        audio.receiver = None
         w._on_partner_event({"type": "audio_mode", "mode": "off"})
-        assert not w.partner_strip.receiving
+        assert not mixer.remote_channels and not w.mixer_widget.remote_keys
+        assert not w.mixer_widget.channel_strips["P1"].isVisible()
+        assert w.mixer_widget.width() == two
     finally:
+        w._partner_audio.receiver = None
         w._partner_audio.mode = "off"
         w._partner_audio.stop_all()
         w.close()
@@ -597,3 +663,127 @@ def test_main_window_wires_the_partner_audio_into_the_engine_and_the_mixer(qtbot
         w.usb_watcher.stop()
         w.audio_engine.close()
         w.library.close_all()
+
+
+# ---- the partner's decks, one stream each ---------------------------------------------------------------------
+def test_packets_carry_a_channel_and_old_receivers_still_read_the_rest():
+    block = sine(300, 128, 44100)
+    for channel in (0, 1, 4):
+        got = pa.unpack_audio_channel(KEY, pa.pack_audio(KEY, 9, 3, 44100, block, channel))
+        assert got[:4] == (channel, 9, 3, 44100)
+    assert pa.unpack_audio(KEY, pa.pack_audio(KEY, 9, 3, 44100, block, 2))[:3] == (9, 3, 44100)   # the old reader ignores it
+    with pytest.raises(ValueError):
+        pa.pack_audio(KEY, 9, 3, 44100, block, 5)
+    forged = bytearray(pa.pack_audio(KEY, 9, 3, 44100, block, 2))
+    forged[3] = 3                                                                          # the channel byte, altered
+    with pytest.raises(ProtocolError):
+        pa.unpack_audio_channel(KEY, bytes(forged))                                        # the signature no longer holds
+
+
+def test_the_receiver_keeps_each_channel_in_its_own_buffer():
+    audio = pa.PartnerAudio(44100)
+    port = audio.start_receiving(KEY, "127.0.0.1")
+    tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        for seq in range(6):
+            for channel, freq in ((1, 300), (2, 700)):
+                tx.sendto(pa.pack_audio(KEY, 5, seq, 44100, sine(freq, 256, 44100, start=seq * 256), channel),
+                          ("127.0.0.1", port))
+        tx.sendto(pa.pack_audio(KEY, 5, 0, 44100, sine(300, 256, 44100), 0), ("127.0.0.1", port))
+        assert wait_for2(lambda: audio.channels() == [0, 1, 2])
+        assert audio.jitter_for(1).stats["received"] == 6 and audio.jitter_for(2).stats["received"] == 6
+        assert audio.jitter_for(1).is_live() and audio.jitter_for(2).is_live()
+        assert audio.jitter_for(7) is None
+        audio.stop_receiving()
+        assert audio.channels() == []                                                      # stopped: all gone
+    finally:
+        tx.close()
+        audio.stop_all()
+
+
+def test_a_quiet_deck_stops_streaming_after_a_moment():
+    audio = pa.PartnerAudio(44100)
+    pushed = []
+
+    class Sender:
+        def push(self, block, channel=0):
+            pushed.append(channel)
+    audio.sender = Sender()
+    block = np.zeros((64, 2), dtype=np.float32)
+    audio.push_decks({1: block, 2: block}, {1: True, 2: False}, now=100.0)
+    assert pushed == [1]                                                                   # deck 2 never made a sound
+    pushed.clear()
+    audio.push_decks({1: block, 2: block}, {1: False, 2: False}, now=100.3)
+    assert pushed == [1]                                                                   # deck 1's tail still goes
+    pushed.clear()
+    audio.push_decks({1: block, 2: block}, {1: False, 2: False}, now=101.0)
+    assert pushed == []
+    audio.sender = None
+    audio.push_decks({1: block}, {1: True})                                                # no sender: nothing, no error
+
+
+def test_the_mixer_hands_out_our_decks_before_the_fader():
+    m = Mixer(["1", "2"])
+    m.tick(256)
+    assert sorted(m.deck_blocks) == [1, 2] and m.deck_live == {1: False, 2: False}
+    m.channels["1"].volume = 0.0
+    m.tick(256)
+    assert m.deck_blocks[1].shape == (256, 2)
+
+
+def test_two_pcs_decks_arrive_as_two_channels_of_the_other_mixer():
+    a, b = _audio_pair()
+    try:
+        mixer = Mixer(["1", "2"])
+        mixer.limiter_enabled = False
+        mixer.remote = b.audio
+        a.service.set_audio_mode("send")
+        b.service.set_audio_mode("receive")
+        assert wait_for2(lambda: a.audio.sender is not None and a.audio.deck_mode)         # Bob takes decks one by one
+        played = 0
+        heard = {1: [], 2: []}
+        start = time.monotonic()
+        while played < 130:
+            for channel, freq in ((1, 300), (2, 900)):
+                a.audio.push_decks({channel: sine(freq, 512, 44100, start=played * 512)}, {channel: True})
+            if played == 40:                                                               # the first packets are in
+                for channel in b.audio.channels():
+                    mixer.add_remote_channel(channel).volume = 1.0
+            master, _ = mixer.tick(512)
+            if played > 80:
+                heard[1].append(master[:, 0].copy())
+            played += 1
+            time.sleep(max(0.0, start + played * 512 / 44100 - time.monotonic()))
+        assert sorted(mixer.remote_channels) == ["P1", "P2"]
+        mixer.remote_channels["P2"].volume = 0.0                                           # only deck 1 (300 Hz) is left
+        tail = []
+        for _ in range(60):
+            for channel, freq in ((1, 300), (2, 900)):
+                a.audio.push_decks({channel: sine(freq, 512, 44100, start=played * 512)}, {channel: True})
+            master, _ = mixer.tick(512)
+            tail.append(master[:, 0].copy())
+            played += 1
+            time.sleep(max(0.0, start + played * 512 / 44100 - time.monotonic()))
+        out = np.concatenate(tail[20:])
+        spec = np.abs(np.fft.rfft(out * np.hanning(len(out))))
+        freqs = np.fft.rfftfreq(len(out), 1 / 44100)
+        at = lambda f: spec[np.argmin(np.abs(freqs - f))]                                  # noqa: E731
+        assert at(300) > 20 * at(900)                                                      # deck 2's channel is down
+        assert b.audio.snapshot()["rejected"] == 0
+    finally:
+        _stop(a, b)
+
+
+def test_an_older_receiver_gets_the_master_and_the_mode_resets():
+    a, b = _audio_pair()
+    try:
+        a.service.set_audio_mode("send")
+        b.service._send(b.service._link, "audio_listen", {"port": 40000})                   # no "decks": an older moum deck
+        assert wait_for2(lambda: a.audio.sender is not None)
+        assert a.audio.deck_mode is False
+        b.service.set_audio_mode("receive")
+        assert wait_for2(lambda: a.audio.deck_mode)
+        b.service.set_audio_mode("off")
+        assert wait_for2(lambda: not a.audio.deck_mode)
+    finally:
+        _stop(a, b)

@@ -26,7 +26,7 @@ import sounddevice as sd
 
 from .deck import Deck, next_stamp
 from .decode import ENGINE_SAMPLERATE
-from .dsp import LIMITER_CEILING, LevelMeter
+from .dsp import LIMITER_CEILING, DeckChain, LevelMeter, SweepFilter, ThreeBandEQ
 from .recorder import Recorder
 
 DEFAULT_BLOCK_SIZE = 512
@@ -155,6 +155,45 @@ class RingBuffer:
             return self._count
 
 
+class RemoteDeck:
+    """The partner PC's deck (or its master, from an older partner) as one more mixer channel: it has the
+    same GAIN / 3-band EQ / FILTER as one of our decks (and the Mixer gives it the same fader, crossfader
+    assignment, CUE and FX), but no transport - what it plays is whatever arrives from the network."""
+
+    def __init__(self, channel: int, samplerate: int):
+        self.channel = channel                  # partner/audio.py: 0 = the partner's master, 1..4 = its decks
+        self.samplerate = samplerate
+        self.eq = ThreeBandEQ(samplerate=samplerate)
+        self.filter = SweepFilter(samplerate=samplerate)
+        self.eq.update()
+        self.filter.update()
+        self._chain = DeckChain(self.eq, self.filter)
+        self.trim_gain = 1.0                    # the GAIN knob
+        self.meter = LevelMeter()
+        self.last_silent = True
+
+    def render(self, source, num_frames: int) -> np.ndarray:
+        """`source`: the channel's JitterBuffer (None / not live: silence)."""
+        if source is None or not source.is_live():
+            self.meter.decay(num_frames, self.samplerate)
+            self.last_silent = True
+            return np.zeros((num_frames, 2), dtype=np.float32)
+        self.last_silent = False
+        chain = self._chain
+        if chain.eq is not self.eq or chain.filter is not self.filter:
+            chain = self._chain = DeckChain(self.eq, self.filter)
+        block = chain.process(source.read(num_frames))
+        out = np.empty(block.shape, dtype=np.float32)
+        np.multiply(block, self.trim_gain, out=out, casting="same_kind")
+        self.meter.update(out, self.samplerate)
+        return out
+
+
+def remote_id(channel: int) -> str:
+    """The mixer's id of a partner channel: "P1".."P4" (its decks), "P0" (an older partner's master)."""
+    return "P%d" % channel
+
+
 class Mixer:
     """Pure signal-processing core: no device/IO knowledge, fully testable headless."""
 
@@ -164,12 +203,13 @@ class Mixer:
         self.channels: dict[str, ChannelStrip] = {d: ChannelStrip(deck=self.decks[d]) for d in deck_ids}
         self.crossfader_positions: dict[str, float] = {}  # pair_id -> position, default 0.0 (center)
         self.crossfader_curve = CrossfaderCurve.SMOOTH
-        # The partner PC's audio (partner/audio.py: PartnerAudio) as one more channel: anything with
-        # `active` and `read(n)`. `remote_cue` puts it in the headphone cue mixes too.
+        # The partner PC's audio (partner/audio.py: PartnerAudio): each of the partner's decks is a channel of
+        # its own ("P1".."P4"; "P0" for an older partner's master), added by add_remote_channel() when its
+        # first packet arrives. `remote` is anything with jitter_for(channel) -> a buffer with is_live()/read(n).
         self.remote = None
-        self.remote_volume = 0.8
-        self.remote_muted = False
-        self.remote_cue = False
+        self.remote_channels: dict[str, ChannelStrip] = {}    # replaced as a whole, never changed (the audio thread reads it)
+        self.deck_blocks: dict[int, np.ndarray] = {}          # the latest block of each of our decks (pre-fader), by number
+        self.deck_live: dict[int, bool] = {}
         self.master_gain = 0.85
         self.limiter_enabled = True
         self.master_meter = LevelMeter()
@@ -181,6 +221,27 @@ class Mixer:
         self._fx_engaged: dict[str, int | None] = {d: None for d in deck_ids}   # effect fed last block
         self._scratch_frames = 0                                  # block size the buffers below fit
         self._acc = self._tmp = self._tmp2 = np.zeros((0, 2), dtype=np.float32)
+
+    # ---- the partner's decks as channels ------------------------------------------------
+    def add_remote_channel(self, channel: int) -> ChannelStrip:
+        """The channel strip of partner channel `channel` (made on first use; the settings stay while it exists)."""
+        rid = remote_id(channel)
+        strip = self.remote_channels.get(rid)
+        if strip is None:
+            from .effects import ChannelFx
+
+            self.channel_fx = {**self.channel_fx, rid: ChannelFx(self.samplerate)}
+            self._fx_engaged = {**self._fx_engaged, rid: None}
+            strip = ChannelStrip(deck=RemoteDeck(channel, self.samplerate), volume=0.8)
+            self.remote_channels = {**self.remote_channels, rid: strip}
+        return strip
+
+    def clear_remote_channels(self):
+        self.remote_channels = {}
+
+    def _main_pair(self) -> str:
+        first = next(iter(self.channels.values()), None)
+        return first.pair_id if first is not None else "default"
 
     # ---- sync master (Traktor-style "auto master") -----------------------------------
     def sync_master_id(self) -> str | None:
@@ -314,6 +375,14 @@ class Mixer:
         for deck_id, ch in channels.items():
             deck_blocks[deck_id] = ch.deck.render(num_frames)
             live[deck_id] = not ch.deck.last_silent
+        remote_channels = self.remote_channels           # the partner's decks: channels like ours
+        if remote_channels:
+            channels = {**channels, **remote_channels}
+            remote = self.remote
+            for rid, ch in remote_channels.items():
+                source = remote.jitter_for(ch.deck.channel) if remote is not None else None
+                deck_blocks[rid] = ch.deck.render(source, num_frames)
+                live[rid] = not ch.deck.last_silent
         fx_index = self.fx.selected
         engaged = self._fx_engaged
         if fx_index is not None:
@@ -323,7 +392,7 @@ class Mixer:
 
             bpm = None
             for deck_id, block in deck_blocks.items():
-                amount = knob_to_amount(self.decks[deck_id].filter.position)
+                amount = knob_to_amount(channels[deck_id].deck.filter.position)
                 if amount > AMOUNT_THRESHOLD:
                     if engaged[deck_id] != fx_index:
                         # coming in from dry (or from another effect): the unit was not
@@ -340,6 +409,10 @@ class Mixer:
             for deck_id in engaged:
                 engaged[deck_id] = None
 
+        # what the partner PC may take of our decks: pre-fader (after GAIN / EQ / FILTER / FX), one stream each
+        self.deck_blocks = {int(d): b for d, b in deck_blocks.items() if d in self.decks}
+        self.deck_live = {int(d): v for d, v in live.items() if d in self.decks}
+
         if self._scratch_frames != num_frames:
             self._acc = np.empty((num_frames, 2), dtype=np.float32)
             self._tmp = np.empty((num_frames, 2), dtype=np.float32)
@@ -348,10 +421,11 @@ class Mixer:
         acc, tmp, tmp2 = self._acc, self._tmp, self._tmp2
 
         acc.fill(0.0)
+        main_pair = self._main_pair() if remote_channels else None
         for deck_id, ch in channels.items():
             if not live[deck_id]:
                 continue
-            position = self.crossfader_positions.get(ch.pair_id, 0.0)
+            position = self.crossfader_positions.get(ch.pair_id if deck_id in self.decks else main_pair, 0.0)
             gain = ch.volume * crossfader_gain(position, ch.xfader_assign, self.crossfader_curve)
             if gain == 0.0:
                 continue
@@ -359,14 +433,6 @@ class Mixer:
                 acc += deck_blocks[deck_id]
             else:
                 np.multiply(deck_blocks[deck_id], gain, out=tmp)
-                acc += tmp
-        remote_block = None
-        remote = self.remote
-        if remote is not None and remote.active:
-            remote_block = remote.read(num_frames)
-            gain = 0.0 if self.remote_muted else self.remote_volume
-            if gain > 0.0:
-                np.multiply(remote_block, gain, out=tmp)
                 acc += tmp
         master = np.empty((num_frames, 2), dtype=np.float32)
         if self.limiter_enabled:
@@ -383,8 +449,6 @@ class Mixer:
             cue = np.empty((num_frames, 2), dtype=np.float32)
             cued = [deck_blocks[d] for d, ch in channels.items()
                     if live[d] and controller_id in ch.cue_controllers]
-            if remote_block is not None and self.remote_cue:
-                cued.append(remote_block)
             master_part = bus.mix * bus.volume
             if cued:
                 tmp2[:] = cued[0]
@@ -597,7 +661,10 @@ class AudioEngine:
         self.recorder.push(master)
         partner = self.partner_audio
         if partner is not None:
-            partner.push(master)
+            if getattr(partner, "deck_mode", False):             # the receiver mixes our decks itself: one stream per deck, no master
+                partner.push_decks(self.mixer.deck_blocks, self.mixer.deck_live)
+            else:
+                partner.push(master)
 
     def configure_outputs(self, configs: list[OutputDeviceConfig]):
         """(Re)open output streams. Exactly one config should have is_master_output=True.

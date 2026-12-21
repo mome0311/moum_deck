@@ -14,7 +14,14 @@ tested with simulated time:
 - `AudioSender` / `AudioReceiver`: the threads that move packets. The sender's `push()` is called
   from the realtime audio callback and never waits.
 - `PartnerAudio`: what the app holds - mode (off / send / receive), the sender, the receiver and
-  the jitter buffer the mixer reads.
+  the jitter buffers the mixer reads.
+
+Channels: a packet's flags byte says which channel it belongs to. Channel 0 is the sender's master
+(what every version sends); channels 1-4 are the sender's decks 1-4, one stream each, taken after
+the deck's own GAIN / EQ / FILTER and before its channel fader - so the receiver mixes each of them
+like one of its own decks. A sender only splits into decks when the receiver said it understands
+that (`"decks": true` in its `audio_listen` message); otherwise it sends the master, as before.
+Each channel has its own jitter buffer, so each is ordered, loss-hidden and drift-corrected alone.
 """
 from __future__ import annotations
 
@@ -56,6 +63,10 @@ LOSS_WAIT_SEC = 0.03                           # how long a gap may stay open be
 LOSS_PENDING = 6                               # ... or how many later packets may arrive while it is still missing
 MAX_HIDDEN_PACKETS = 8                         # at most this much silence stands in for a run of lost packets
 SAMPLE_RATES = (8000, 192000)                  # accepted sender rates
+MASTER_CHANNEL = 0                             # the sender's master; 1..MAX_DECK_CHANNEL are its decks
+MAX_DECK_CHANNEL = 4
+DECK_HOLD_SEC = 0.5                            # a deck that went quiet keeps streaming this long (its tail)
+STREAM_IDLE_SEC = 2.0                          # a channel with no packet for this long is not "live"
 
 
 # ---- packets ---------------------------------------------------------------------------------
@@ -63,29 +74,37 @@ def to_int16(block: np.ndarray) -> np.ndarray:
     return (np.clip(np.nan_to_num(block), -1.0, 1.0) * 32767.0).astype("<i2")
 
 
-def pack_audio(key: bytes, stream: int, seq: int, samplerate: int, block: np.ndarray) -> bytes:
-    """One packet from up to MAX_PACKET_FRAMES frames of float32 stereo."""
+def pack_audio(key: bytes, stream: int, seq: int, samplerate: int, block: np.ndarray, channel: int = 0) -> bytes:
+    """One packet from up to MAX_PACKET_FRAMES frames of float32 stereo (`channel`: see the module notes)."""
+    if not 0 <= channel <= MAX_DECK_CHANNEL:
+        raise ValueError("channel 0..%d" % MAX_DECK_CHANNEL)
     if block.ndim != 2 or block.shape[1] != 2 or not 0 < block.shape[0] <= MAX_PACKET_FRAMES:
         raise ValueError("a packet carries 1..%d stereo frames" % MAX_PACKET_FRAMES)
-    body = _HEADER.pack(MAGIC, AUDIO_VERSION, 0, stream & 0xFFFFFFFF, seq & 0xFFFFFFFF, samplerate,
+    body = _HEADER.pack(MAGIC, AUDIO_VERSION, channel, stream & 0xFFFFFFFF, seq & 0xFFFFFFFF, samplerate,
                         block.shape[0]) + to_int16(block).tobytes()
     return body + hmac.new(key, body, hashlib.sha256).digest()[:TAG_BYTES]
 
 
 def unpack_audio(key: bytes, data: bytes) -> tuple[int, int, int, np.ndarray]:
     """(stream, seq, samplerate, float32 stereo block) or ProtocolError for anything not right."""
+    return unpack_audio_channel(key, data)[1:]
+
+
+def unpack_audio_channel(key: bytes, data: bytes) -> tuple[int, int, int, int, np.ndarray]:
+    """(channel, stream, seq, samplerate, float32 stereo block) or ProtocolError for anything not right."""
     if not HEADER_BYTES + TAG_BYTES + 4 <= len(data) <= MAX_PACKET_BYTES:
         raise ProtocolError("bad audio packet size")
     body, tag = data[:-TAG_BYTES], data[-TAG_BYTES:]
     if not hmac.compare_digest(hmac.new(key, body, hashlib.sha256).digest()[:TAG_BYTES], tag):
         raise ProtocolError("bad audio signature")
-    magic, version, _flags, stream, seq, rate, frames = _HEADER.unpack_from(body)
-    if magic != MAGIC or version != AUDIO_VERSION or not SAMPLE_RATES[0] <= rate <= SAMPLE_RATES[1]:
+    magic, version, channel, stream, seq, rate, frames = _HEADER.unpack_from(body)
+    if magic != MAGIC or version != AUDIO_VERSION or not SAMPLE_RATES[0] <= rate <= SAMPLE_RATES[1] \
+            or channel > MAX_DECK_CHANNEL:
         raise ProtocolError("bad audio header")
     if not 0 < frames <= MAX_PACKET_FRAMES or len(body) != HEADER_BYTES + frames * 4:
         raise ProtocolError("bad audio length")
     pcm = np.frombuffer(body, dtype="<i2", offset=HEADER_BYTES).reshape(frames, 2)
-    return stream, seq, rate, pcm.astype(np.float32) / 32767.0
+    return channel, stream, seq, rate, pcm.astype(np.float32) / 32767.0
 
 
 # ---- the jitter buffer -----------------------------------------------------------------------
@@ -125,6 +144,7 @@ class JitterBuffer:
             self._fill_ema: float | None = None
             self._target_ms = self.base_target_ms
             self._quiet_reads = 0
+            self.last_rx = 0.0                      # when the latest packet arrived (monotonic; 0: none yet)
             self.stats = {"received": 0, "lost": 0, "late": 0, "duplicate": 0, "underruns": 0, "overruns": 0,
                           "streams": 0}
 
@@ -143,6 +163,7 @@ class JitterBuffer:
                 self._fill_ema = None
                 self.stats["streams"] += 1
             self.stats["received"] += 1
+            self.last_rx = now
             if self._next_seq is None:
                 self._next_seq = seq
             gap = (seq - self._next_seq) & 0xFFFFFFFF
@@ -207,6 +228,11 @@ class JitterBuffer:
     @property
     def ratio(self) -> float:
         return (self._rate / self.local_rate if self._rate else 1.0) * (1.0 + self._adjust)
+
+    def is_live(self, now: float | None = None, idle: float = STREAM_IDLE_SEC) -> bool:
+        """Packets are arriving (one came within `idle` seconds)."""
+        now = time.monotonic() if now is None else now
+        return self._rate != 0 and now - self.last_rx <= idle
 
     def fill_frames(self) -> float:
         with self._lock:
@@ -280,34 +306,36 @@ class AudioSender:
         self._key = key
         self._rate = int(samplerate)
         self._stream = secrets.randbits(32)
-        self._seq = 0
-        self._queue: "queue.Queue[np.ndarray | None]" = queue.Queue(maxsize=64)
+        self._seqs: dict[int, int] = {}
+        self._queue: "queue.Queue[tuple[int, np.ndarray] | None]" = queue.Queue(maxsize=64)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sent = 0
         self.dropped = 0
         self._thread = threading.Thread(target=self._run, daemon=True, name="partner-audio-send")
         self._thread.start()
 
-    def push(self, block: np.ndarray):
+    def push(self, block: np.ndarray, channel: int = MASTER_CHANNEL):
         """Called from the audio callback every block: copies and returns at once (full queue: dropped)."""
         try:
-            self._queue.put_nowait(np.array(block, dtype=np.float32, copy=True))
+            self._queue.put_nowait((channel, np.array(block, dtype=np.float32, copy=True)))
         except queue.Full:
             self.dropped += 1
 
     def _run(self):
         while True:
-            block = self._queue.get()
-            if block is None:
+            item = self._queue.get()
+            if item is None:
                 return
+            channel, block = item
             for start in range(0, len(block), MAX_PACKET_FRAMES):
                 chunk = block[start:start + MAX_PACKET_FRAMES]
+                seq = self._seqs.get(channel, 0)
                 try:
-                    self._sock.sendto(pack_audio(self._key, self._stream, self._seq, self._rate, chunk), self._dest)
+                    self._sock.sendto(pack_audio(self._key, self._stream, seq, self._rate, chunk, channel), self._dest)
                     self.sent += 1
                 except OSError:
                     self.dropped += 1
-                self._seq = (self._seq + 1) & 0xFFFFFFFF
+                self._seqs[channel] = (seq + 1) & 0xFFFFFFFF
 
     def stop(self):
         try:
@@ -319,8 +347,10 @@ class AudioSender:
 
 
 class AudioReceiver:
-    def __init__(self, jitter: JitterBuffer, key: bytes, from_ip: str | None = None):
-        self._jitter = jitter
+    """`jitter`: a JitterBuffer (only the master channel is taken) or a function channel -> JitterBuffer."""
+
+    def __init__(self, jitter, key: bytes, from_ip: str | None = None):
+        self._jitter_for = jitter if callable(jitter) else (lambda ch, j=jitter: j if ch == MASTER_CHANNEL else None)
         self._key = key
         self._from_ip = from_ip
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -344,11 +374,15 @@ class AudioReceiver:
                 self.rejected += 1
                 continue
             try:
-                stream, seq, rate, block = unpack_audio(self._key, data)
+                channel, stream, seq, rate, block = unpack_audio_channel(self._key, data)
             except ProtocolError:
                 self.rejected += 1
                 continue
-            self._jitter.write_packet(stream, seq, rate, block)
+            jitter = self._jitter_for(channel)
+            if jitter is None:
+                self.rejected += 1
+                continue
+            jitter.write_packet(stream, seq, rate, block)
 
     def stop(self):
         self._stopped.set()
@@ -366,11 +400,15 @@ class PartnerAudio:
     def __init__(self, samplerate: int):
         self.samplerate = int(samplerate)
         self.mode = "off"                       # "off" | "send" | "receive"
-        self.jitter = JitterBuffer(samplerate)
+        self.jitter = JitterBuffer(samplerate)  # channel 0: the partner's master
+        self.jitters: dict[int, JitterBuffer] = {MASTER_CHANNEL: self.jitter}   # copy-on-write: read by the mixer thread
+        self.deck_mode = False                  # the receiver wants our decks one by one (it said so)
+        self._hold: dict[int, float] = {}       # deck channel -> when it last made sound (sender side)
         self.sender: AudioSender | None = None
         self.receiver: AudioReceiver | None = None
         self.silence_speakers = False           # while sending: this PC's own speakers stay quiet
         self._lock = threading.Lock()
+        self._lock_jitters = threading.Lock()
 
     # engine side (realtime thread): both are cheap and never wait
     def push(self, block: np.ndarray):
@@ -378,12 +416,43 @@ class PartnerAudio:
         if sender is not None:
             sender.push(block)
 
+    def push_decks(self, blocks: dict[int, np.ndarray], live: dict[int, bool], now: float | None = None):
+        """Sender side, per block: `blocks` = {deck channel 1..4: its block}, `live`: whether the deck makes
+        sound. A quiet deck stops streaming after DECK_HOLD_SEC (its tail), so idle decks cost no bandwidth."""
+        sender = self.sender
+        if sender is None:
+            return
+        now = time.monotonic() if now is None else now
+        for channel, block in blocks.items():
+            if live.get(channel):
+                self._hold[channel] = now
+            elif now - self._hold.get(channel, -1e9) > DECK_HOLD_SEC:
+                continue
+            sender.push(block, channel)
+
     @property
     def active(self) -> bool:                   # the mixer adds the partner's audio only in receive mode
         return self.receiver is not None
 
     def read(self, n: int) -> np.ndarray:
         return self.jitter.read(n)
+
+    def jitter_for(self, channel: int) -> JitterBuffer | None:
+        """The buffer of one channel, made on first use (the receive thread asks)."""
+        if not 0 <= channel <= MAX_DECK_CHANNEL:
+            return None
+        jb = self.jitters.get(channel)
+        if jb is None:
+            with self._lock_jitters:
+                jb = self.jitters.get(channel)
+                if jb is None:
+                    jb = JitterBuffer(self.samplerate)
+                    self.jitters = {**self.jitters, channel: jb}
+        return jb
+
+    def channels(self) -> list[int]:
+        """Channels that have received something since receiving started, in order."""
+        return sorted(ch for ch, jb in self.jitters.items() if jb._rate)
 
     @property
     def mute_main(self) -> bool:
@@ -394,7 +463,7 @@ class PartnerAudio:
         with self._lock:
             self.stop_receiving()
             self.jitter.reset()
-            self.receiver = AudioReceiver(self.jitter, key, from_ip)
+            self.receiver = AudioReceiver(self.jitter_for, key, from_ip)
             return self.receiver.port
 
     def stop_receiving(self):
@@ -402,6 +471,7 @@ class PartnerAudio:
         if receiver is not None:
             receiver.stop()
         self.jitter.reset()
+        self.jitters = {MASTER_CHANNEL: self.jitter}
 
     def start_sending(self, dest: tuple[str, int], key: bytes):
         with self._lock:
@@ -409,6 +479,7 @@ class PartnerAudio:
             self.sender = AudioSender(dest, key, self.samplerate)
 
     def stop_sending(self):
+        self._hold.clear()
         sender, self.sender = self.sender, None
         if sender is not None:
             sender.stop()
@@ -419,6 +490,15 @@ class PartnerAudio:
 
     def snapshot(self) -> dict:
         info = self.jitter.snapshot() if self.receiver is not None else {}
+        if self.receiver is not None:                  # the numbers of every channel together (the worst drift is shown)
+            snaps = [jb.snapshot() for jb in self.jitters.values() if jb._rate]
+            if snaps:
+                info = dict(info)
+                for key in ("received", "lost", "late", "duplicate", "underruns", "overruns", "streams"):
+                    info[key] = sum(s[key] for s in snaps)
+                info["fill_ms"] = min(s["fill_ms"] for s in snaps)
+                info["drift_ppm"] = max((s["drift_ppm"] for s in snaps), key=abs)
+                info["active"] = True
         sender, receiver = self.sender, self.receiver
         return {"mode": self.mode, "sending": sender is not None,
                 "sent": sender.sent if sender else 0, "send_dropped": sender.dropped if sender else 0,

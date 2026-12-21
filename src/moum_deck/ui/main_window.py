@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from .. import pad_colors, updater
 from ..audio.decode import DecodeError, UnsupportedFormatError
 from ..audio.deck import HotCue, LoopRegion
-from ..audio.engine import AudioEngine, CrossfaderCurve, OutputDeviceConfig
+from ..audio.engine import AudioEngine, CrossfaderCurve, OutputDeviceConfig, XfaderAssign, remote_id
 from ..config import AppSettings, default_recording_dir
 from ..controllers.manager import ControllerManager
 from .recording_saved import RecordingSavedDialog
@@ -358,9 +358,6 @@ class MainWindow(QMainWindow):
         self.clock_label = self.header.clock_label
         page_layout.addWidget(self.header)
         self.partner_strip = PartnerStrip()
-        self.partner_strip.remote_volume_changed.connect(lambda v: setattr(self.audio_engine.mixer, "remote_volume", v))
-        self.partner_strip.remote_muted_changed.connect(lambda m: setattr(self.audio_engine.mixer, "remote_muted", m))
-        self.partner_strip.remote_cue_changed.connect(lambda c: setattr(self.audio_engine.mixer, "remote_cue", c))
         self.partner_strip.sync_requested.connect(self._sync_to_partner_deck)
         page_layout.addWidget(self.partner_strip)       # the partner's decks, only while connected
         self._content_host = QVBoxLayout()
@@ -549,7 +546,7 @@ class MainWindow(QMainWindow):
             for deck_id in visible:
                 decks.addWidget(self.deck_widgets[deck_id], 1)
             mid.addLayout(decks, 1)
-            self.mixer_widget.setFixedWidth(456 if four else 400)
+            self.mixer_widget.setFixedWidth((456 if four else 400) + self.mixer_widget.remote_extra_width())
             mid.addWidget(self.mixer_widget)
             top_layout.addLayout(mid, 1)
             self.library_widget.setMinimumHeight(160)
@@ -570,11 +567,14 @@ class MainWindow(QMainWindow):
                 if column[0] == "1":
                     # 2 decks: knob labels sit under the knobs, so the mixer can be
                     # narrower than the 4-deck one and the decks get the width
+                    extra = self.mixer_widget.remote_extra_width()
                     if four:
-                        self.mixer_widget.setMaximumWidth(600)
-                        self.mixer_widget.setMinimumWidth(500)
+                        self.mixer_widget.setMaximumWidth(600 + extra)
+                        self.mixer_widget.setMinimumWidth(500 + extra)
                     else:
-                        self.mixer_widget.setFixedWidth(400)
+                        self.mixer_widget.setMinimumWidth(0)
+                        self.mixer_widget.setMaximumWidth(16777215)
+                        self.mixer_widget.setFixedWidth(400 + extra)
                     mid.addWidget(self.mixer_widget)
             top_layout.addLayout(mid, 440)
             self.library_widget.setMinimumHeight(128)
@@ -1414,9 +1414,9 @@ class MainWindow(QMainWindow):
             service.stop()
         self._partner_audio.stop_all()
         self._partner_audio.mode = "off"
-        self.partner_strip.set_receiving(False)
         self._partner_name_now = ""
         self.partner_strip.set_link(None)
+        self._sync_remote_channels()
         self.header.set_partner("off")
 
     def _open_partner_dialog(self):
@@ -1459,6 +1459,92 @@ class MainWindow(QMainWindow):
         self.settings.partner_silence_speakers = on
         self.settings.save()
         self._partner_audio.silence_speakers = on
+
+    # ---- the partner's decks as mixer channels (while its audio comes in) ---------------------------------
+    def _sync_remote_channels(self):
+        """One strip per channel the partner sends (its decks; an older partner's master), shown to the right
+        of ours while receiving. A channel appears with its first packet and stays until receiving stops, so
+        the mixer does not jump around during a set."""
+        audio = self._partner_audio
+        mixer = self.audio_engine.mixer
+        chans = audio.channels() if audio.active else []
+        keys = [remote_id(c) for c in chans]
+        if keys == self.mixer_widget.remote_keys:
+            return
+        if not chans:
+            mixer.clear_remote_channels()
+        for c in chans:
+            mixer.add_remote_channel(c)
+        name = self._partner_name_now or tr("Partner")
+        info = {}
+        for c in chans:
+            rid = remote_id(c)
+            if c == 0:
+                info[rid] = ("P", tr("{name}: master", name=name))
+            else:
+                info[rid] = ("P" + theme.DECK_LETTERS[str(c)], tr("{name}: deck {letter}", name=name,
+                                                                  letter=theme.DECK_LETTERS[str(c)]))
+        self.mixer_widget.set_remote_strips(info)
+        for rid in keys:
+            self._wire_remote_strip(rid)
+        self._apply_layout()
+
+    def _wire_remote_strip(self, rid: str):
+        strip = self.mixer_widget.channel_strips[rid]
+        if getattr(strip, "_wired", False):
+            return
+        strip._wired = True
+
+        def deck():
+            ch = self.audio_engine.mixer.remote_channels.get(rid)
+            return ch.deck if ch is not None else None
+
+        def channel():
+            return self.audio_engine.mixer.remote_channels.get(rid)
+
+        def set_gain(v):
+            d = deck()
+            if d is not None:
+                d.trim_gain = v * 2.0
+
+        def set_eq(field, v):
+            d = deck()
+            if d is not None:
+                setattr(d.eq, field, v)
+                d.eq.update()
+
+        def set_filter(v):
+            d = deck()
+            if d is not None:
+                d.filter.position = v
+                d.filter.update()
+
+        def set_volume(v):
+            ch = channel()
+            if ch is not None:
+                ch.volume = v
+
+        def set_cue(on):
+            ch = channel()
+            if ch is None:
+                return
+            bus_id = self._cue_bus_id("slot1")
+            self._cue_bus("slot1")
+            (ch.cue_controllers.add if on else ch.cue_controllers.discard)(bus_id)
+
+        def set_xf(state):
+            ch = channel()
+            if ch is not None:
+                ch.xfader_assign = {"thru": XfaderAssign.THRU, "A": XfaderAssign.A, "B": XfaderAssign.B}[state]
+
+        strip.gain_changed.connect(set_gain)
+        strip.eq_high_changed.connect(lambda v: set_eq("high_gain", v))
+        strip.eq_mid_changed.connect(lambda v: set_eq("mid_gain", v))
+        strip.eq_low_changed.connect(lambda v: set_eq("low_gain", v))
+        strip.filter_changed.connect(set_filter)
+        strip.volume_changed.connect(set_volume)
+        strip.pfl_toggled.connect(set_cue)
+        strip.xf_assign_changed.connect(set_xf)
 
     def _partner_audio_text(self) -> str:
         snap = self._partner_audio.snapshot()
@@ -1573,14 +1659,14 @@ class MainWindow(QMainWindow):
         elif kind == "disconnected":
             self._partner_name_now = ""
             self.partner_strip.set_link(None)
-            self.partner_strip.set_receiving(False)
+            self._sync_remote_channels()
             self.header.set_partner("searching" if self._partner else "off",
                                     tr("Partner PC: looking for another moum deck"))
             if dlg is not None:
                 dlg.set_connected(None)
             self.notify(tr("Partner PC disconnected: {reason}", reason=ev.get("reason", "")), "warn")
         elif kind == "audio_mode":
-            self.partner_strip.set_receiving(ev["mode"] == "receive")
+            self._sync_remote_channels()
             if dlg is not None:
                 dlg.set_audio_mode(ev["mode"])
         elif kind == "state":
@@ -3401,8 +3487,14 @@ class MainWindow(QMainWindow):
             if strip is not None:
                 strip.set_meter_db(deck.meter.rms_db)
         self.mixer_widget.set_master_meter_db(self.audio_engine.mixer.master_meter.rms_db)
+        for rid, ch in self.audio_engine.mixer.remote_channels.items():
+            strip = self.mixer_widget.channel_strips.get(rid)
+            if strip is not None:
+                strip.set_meter_db(ch.deck.meter.rms_db)
 
         self._motion_frame += 1
+        if self._motion_frame % 15 == 0 and (self._partner_audio.active or self.mixer_widget.remote_keys):
+            self._sync_remote_channels()
         if self._motion_frame % 2 == 0:
             self._sync_mixer_from_engine(visible)
 
@@ -3410,7 +3502,7 @@ class MainWindow(QMainWindow):
         """Controller moves -> on-screen mixer moves (~30 Hz)."""
         mixer = self.audio_engine.mixer
         letters = {d: theme.DECK_LETTERS[d] for d in visible}
-        slot_of = lambda d: "slot1" if d in DECK_PAIRS["slot1"] else "slot2"  # noqa: E731
+        slot_of = lambda d: "slot1" if d in DECK_PAIRS["slot1"] or d.startswith("P") else "slot2"  # noqa: E731
         xfader_pair = mixer.channels["1"].pair_id if "1" in mixer.channels else None
         self.mixer_widget.sync_from_engine(mixer, letters, lambda d: self._cue_bus_id(slot_of(d)), xfader_pair)
         for slot_key, bus_widget in self.headphone_buses.items():

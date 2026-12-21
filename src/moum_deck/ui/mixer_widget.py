@@ -22,9 +22,13 @@ class ChannelStripWidget(QWidget):
     filter_changed = Signal(float)
     volume_changed = Signal(float)   # 0..1
     pfl_toggled = Signal(bool)
+    xf_assign_changed = Signal(str)  # "thru" | "A" | "B" (partner channels only: our decks' come from the hardware)
 
-    def __init__(self, deck_letter: str, accent_color: str | None = None, parent=None):
+    XF_STATES = ("thru", "A", "B")
+
+    def __init__(self, deck_letter: str, accent_color: str | None = None, parent=None, remote: bool = False):
         super().__init__(parent)
+        self.remote = remote
         self.badge = Badge(deck_letter, accent_color or theme.GROOVE, 26)
         self.letter_label = self.badge
         self.gain_readout = label(tr("AUTO ±0.0 dB"), 10, 600, theme.MUTE)
@@ -42,6 +46,12 @@ class ChannelStripWidget(QWidget):
 
         self.pfl_button = Pill("CUE", height=26, px=11, checkable=True)
         self.pfl_button.toggled.connect(self.pfl_toggled)
+        self.xf_button: Pill | None = None
+        self._xf_state = "thru"
+        if remote:                                     # the crossfader side of a partner channel is chosen here
+            self.xf_button = Pill("XF –", height=26, px=11)
+            self.xf_button.clicked.connect(self._cycle_xf)
+            tip(self.xf_button, tr("Crossfader: not assigned (–), A side or B side. Click to change."))
 
         self.meter = Meter(6)
         self.volume = Fader(Qt.Vertical, 0.8, groove_w=12, cap=(32, 16))
@@ -57,6 +67,17 @@ class ChannelStripWidget(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         self.set_compact(False)
+
+    def _cycle_xf(self):
+        self.set_xf_assign(self.XF_STATES[(self.XF_STATES.index(self._xf_state) + 1) % 3])
+        self.xf_assign_changed.emit(self._xf_state)
+
+    def set_xf_assign(self, state: str):
+        if self.xf_button is None or state not in self.XF_STATES:
+            return
+        self._xf_state = state
+        self.xf_button.setText("XF –" if state == "thru" else f"XF {state}")
+        self.xf_button.set_active(state != "thru")
 
     def set_tight(self, tight: bool):
         """Short mixer (4 decks on 1366x768 screens): closer knob rows, so the channel fader
@@ -76,7 +97,7 @@ class ChannelStripWidget(QWidget):
             return
         self._stacked = stacked
         for w in [self.badge, self.gain_readout, *self.knob_labels, *self.knobs, self.pfl_button,
-                  self.meter, self.volume]:
+                  self.meter, self.volume, *([self.xf_button] if self.xf_button else [])]:
             w.setParent(self._stash)
         body = QWidget(self)
         lay = QVBoxLayout(body)
@@ -119,6 +140,8 @@ class ChannelStripWidget(QWidget):
             bottom.setContentsMargins(0, 0, 0, 0)
             bottom.setSpacing(4)
             bottom.addWidget(self.pfl_button, 1)
+            if self.xf_button is not None:
+                bottom.addWidget(self.xf_button, 1)
             self._badge_bottom = bottom
             lay.addLayout(bottom)
             if self._body is not None:
@@ -139,7 +162,10 @@ class ChannelStripWidget(QWidget):
                 lbl.setFont(theme.font(10, 700))
                 lay.addLayout(hbox(lbl, None, knob, spacing=4))
         self.gain_readout.setVisible(stacked)
-        lay.addWidget(self.pfl_button)
+        if self.xf_button is not None:
+            lay.addLayout(hbox(self.pfl_button, self.xf_button, spacing=4))
+        else:
+            lay.addWidget(self.pfl_button)
         fader_row = QHBoxLayout()
         fader_row.setSpacing(8)
         fader_row.addStretch(1)
@@ -348,11 +374,37 @@ class MixerWidget(QWidget):
         lay.addLayout(self._grid, 1)
         lay.addLayout(hbox(self.xf_left_label, self.crossfader, self.xf_right_label, 8, self.curve_segment, spacing=10))
         self._order: list[str] = []
+        self._local_order: list[str] = []
+        self._master_width: int | None = None
+        self.remote_keys: list[str] = []         # the partner's channels shown after ours ("P1".."P4")
         self.set_channel_order([l for l in deck_letters if l in ("A", "B")] or deck_letters)
 
+    # width one partner strip takes (the mixer tile grows by this much per strip)
+    REMOTE_STRIP_W = 76
+
+    def remote_extra_width(self) -> int:
+        return self.REMOTE_STRIP_W * len(self.remote_keys)
+
+    def set_remote_strips(self, channels: dict[str, tuple[str, str]], accent: str | None = None):
+        """The partner's channels to show, {key: (badge text, tooltip)}; they sit to the right of our decks."""
+        for key, (text, hint) in channels.items():
+            strip = self.channel_strips.get(key)
+            if strip is None:
+                strip = ChannelStripWidget(text, accent or theme.S2, remote=True)
+                self.channel_strips[key] = strip
+            strip.badge.letter = text
+            strip.badge.update()
+            tip(strip, hint)
+        for key in [k for k in self.channel_strips if k.startswith("P") and k not in channels]:
+            self.channel_strips[key].setVisible(False)
+        self.remote_keys = list(channels)
+        self.set_channel_order(self._local_order, self._master_width)
+
     def set_channel_order(self, letters: list[str], master_width: int | None = None):
-        """Which strips are shown, left to right (4 decks: C, A, B, D), plus the master
-        column width (README: 1a-2 150px, 1a-4 130px, 1b-2 130px, 1b-4 110px)."""
+        """Which strips are shown, left to right (4 decks: C, A, B, D, then the partner's channels), plus
+        the master column width (README: 1a-2 150px, 1a-4 130px, 1b-2 130px, 1b-4 110px)."""
+        self._local_order, self._master_width = list(letters), master_width
+        letters = list(letters) + self.remote_keys
         while self._grid.count():
             self._grid.takeAt(0)
         for strip in self.channel_strips.values():
@@ -442,18 +494,24 @@ class MixerWidget(QWidget):
         """Mirror the audio engine onto the on-screen controls, so moving a knob or
         fader on the controller moves it here too. Never emits the widgets' change
         signals and never overrides a control the mouse is currently dragging."""
+        deck_letters = {**deck_letters, **{rid: rid for rid in mixer.remote_channels}}
         for deck_id, letter in deck_letters.items():
             strip = self.channel_strips.get(letter)
             if strip is None or not strip.isVisible():
                 continue
-            deck = mixer.decks[deck_id]
+            channel = mixer.channels.get(deck_id) or mixer.remote_channels.get(deck_id)
+            if channel is None:
+                continue
+            deck = channel.deck
+            if strip.remote:
+                strip.set_xf_assign({"thru": "thru", "A": "A", "B": "B"}[channel.xfader_assign.value])
             strip.gain_knob.sync_value(deck.trim_gain / 2.0)
             strip.high_knob.sync_value((deck.eq.high_gain + 1) / 2)
             strip.mid_knob.sync_value((deck.eq.mid_gain + 1) / 2)
             strip.low_knob.sync_value((deck.eq.low_gain + 1) / 2)
             strip.filter_knob.sync_value((deck.filter.position + 1) / 2)
-            strip.volume.sync_value(mixer.channels[deck_id].volume)
-            cued = cue_bus_for_deck(deck_id) in mixer.channels[deck_id].cue_controllers
+            strip.volume.sync_value(channel.volume)
+            cued = cue_bus_for_deck(deck_id) in channel.cue_controllers
             if strip.pfl_button.isChecked() != cued:
                 strip.pfl_button.blockSignals(True)
                 strip.pfl_button.setChecked(cued)

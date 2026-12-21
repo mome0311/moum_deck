@@ -7,7 +7,7 @@ import time
 
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import QMenu, QPushButton, QSizePolicy, QSlider, QWidget
+from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
 
 from ..partner.state import (DeckState, PeerClock, beat_phase_now, effective_bpm, position_now,
                              track_key)
@@ -24,12 +24,7 @@ def _mmss(sec: float) -> str:
 
 
 class PartnerStrip(QWidget):
-    remote_volume_changed = Signal(float)      # 0..1: the partner's audio in our mix
-    remote_muted_changed = Signal(bool)
-    remote_cue_changed = Signal(bool)
     sync_requested = Signal(str, float, float)  # our deck id, the partner deck's BPM, its place in the beat (0..1)
-
-    REMOTE_W = 270                              # room the REMOTE controls take at the right while receiving
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -40,7 +35,6 @@ class PartnerStrip(QWidget):
         self.rtt_ms: float | None = None
         self.decks: list[DeckState] = []
         self.mine: list[DeckState] = []
-        self.receiving = False
         self.clock = PeerClock()
         self._sent_at = time.monotonic()                  # when (on our clock) the partner made its last state
         self.waves: dict[str, tuple[str, list[int]]] = {}    # partner deck id -> (track key, overview points)
@@ -48,40 +42,7 @@ class PartnerStrip(QWidget):
         self._tick = QTimer(self)                         # the playheads move while a partner deck plays
         self._tick.setInterval(60)
         self._tick.timeout.connect(self._on_tick)
-        self.volume = QSlider(Qt.Horizontal, self)
-        self.volume.setRange(0, 100)
-        self.volume.setValue(80)
-        self.volume.setFixedWidth(110)
-        self.mute = QPushButton("M", self)
-        self.cue = QPushButton(tr("CUE"), self)
-        for button, width in ((self.mute, 30), (self.cue, 44)):
-            button.setCheckable(True)
-            button.setFixedSize(width, 26)
-            button.setCursor(Qt.PointingHandCursor)
-        self.volume.valueChanged.connect(lambda v: self.remote_volume_changed.emit(v / 100.0))
-        self.mute.toggled.connect(self.remote_muted_changed)
-        self.cue.toggled.connect(self.remote_cue_changed)
-        self._place_remote()
         self.setVisible(False)
-
-    def set_receiving(self, on: bool):
-        """The partner's audio is coming into our mix: show its level / mute / cue."""
-        self.receiving = on
-        self._place_remote()
-        self.update()
-
-    def resizeEvent(self, event):  # noqa: N802
-        super().resizeEvent(event)
-        self._place_remote()
-
-    def _place_remote(self):
-        for w in (self.volume, self.mute, self.cue):
-            w.setVisible(self.receiving)
-        right = self.width() - 36
-        y = (self.height() - 26) // 2
-        self.cue.move(right - self.cue.width(), y)
-        self.mute.move(self.cue.x() - 6 - self.mute.width(), y)
-        self.volume.move(self.mute.x() - 10 - self.volume.width(), y)
 
     def set_link(self, name: str | None, rtt_ms: float | None = None):
         """The partner's name (None = nobody connected: the band hides)."""
@@ -190,20 +151,14 @@ class PartnerStrip(QWidget):
             p.setFont(theme.font(11, 600))
             p.drawText(QRectF(r.left() + head_w - 52, r.top() + 6, 50, 16), Qt.AlignRight | Qt.AlignVCenter,
                        f"{self.rtt_ms:.0f} ms")
-        if self.receiving:
-            p.setPen(QColor(theme.S2))
-            p.setFont(theme.font(11, 800))
-            p.drawText(QRectF(self.volume.x() - 66, r.top(), 60, r.height()), Qt.AlignRight | Qt.AlignVCenter,
-                       tr("REMOTE"))
         self._cells = []
         shown = [d for d in self.decks if d.loaded or d.playing]
         cells = shown or self.decks
         left = r.left() + head_w + 12
-        reserve = self.REMOTE_W if self.receiving else 0
         if not cells:
             return
         gap = 10.0
-        w = (r.right() - 12 - reserve - left - gap * (len(cells) - 1)) / len(cells)
+        w = (r.right() - 12 - left - gap * (len(cells) - 1)) / len(cells)
         for i, d in enumerate(cells):
             self._cell(p, QRectF(left + i * (w + gap), r.top() + 5, w, r.height() - 10), d)
 

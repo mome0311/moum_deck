@@ -38,8 +38,13 @@ JA_PARTNER = {
     "Partner PC: {msg}": "Partner PC: {msg}",
     "Audio": "オーディオ",
     "Off": "オフ",
-    "Send my audio to the partner": "自分の音を相手へ送る",
-    "Receive the partner's audio (mixed into my output)": "相手の音を受け取る（自分の出力に混ぜる）",
+    "Send my decks to the partner": "自分のデッキを相手へ送る",
+    "Receive the partner's decks (as mixer channels)": "相手のデッキを受け取る（ミキサーのチャンネルとして使う）",
+    "Partner": "相手",
+    "{name}: master": "{name}: マスター",
+    "{name}: deck {letter}": "{name}: デッキ {letter}",
+    "Crossfader: not assigned (–), A side or B side. Click to change.":
+        "クロスフェーダー: 割り当てなし（–）、A 側、B 側。クリックで切り替えます。",
     "While sending, keep this PC's speakers silent (headphones keep working)":
         "送っている間、この PC のスピーカーは鳴らさない（ヘッドホンは使えます）",
     "One PC sends and the other receives: choose Send on one and Receive on the other. Sound reaches the "
