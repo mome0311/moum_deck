@@ -21,7 +21,7 @@ import time
 from typing import Callable
 
 from . import protocol as pr
-from .state import DeckState, clean_decks
+from .state import DeckState, clean_decks, clean_wave
 
 logger = logging.getLogger(__name__)
 
@@ -554,7 +554,12 @@ class PartnerService:
                         link.rtt_ms = max(0.0, (time.monotonic() - ts) * 1000.0)
                         self._emit("rtt", rtt_ms=link.rtt_ms)
                 elif kind == "state":
-                    self._emit("state", decks=clean_decks(data.get("decks")))
+                    self._emit("state", decks=clean_decks(data.get("decks")), peer_time=data.get("t"),
+                               arrived=time.monotonic())
+                elif kind == "wave":
+                    wave = clean_wave(data)
+                    if wave is not None:
+                        self._emit("wave", deck_id=wave[0], key=wave[1], peaks=wave[2])
                 elif kind == "audio_listen":
                     self._on_audio_listen(link, data)
                 elif kind == "audio_stop":
@@ -647,7 +652,13 @@ class PartnerService:
     def send_state(self, decks: list[DeckState]):
         link = self._link
         if link is not None and not link.closed.is_set():
-            self._send(link, "state", {"decks": [d.to_dict() for d in decks]})
+            self._send(link, "state", {"decks": [d.to_dict() for d in decks], "t": time.monotonic()})
+
+    def send_wave(self, deck_id: str, key: str, peaks: list[int]):
+        """A loaded track's overview (once per track): the partner draws it with our playhead."""
+        link = self._link
+        if link is not None and not link.closed.is_set():
+            self._send(link, "wave", {"deck_id": deck_id, "key": key, "peaks": peaks})
 
     def disconnect(self):
         link = self._link

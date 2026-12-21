@@ -38,7 +38,7 @@ from ..library.usb import RemovableVolume, UsbWatcher
 from ..partner import protocol as partner_protocol
 from ..partner.audio import PartnerAudio
 from ..partner.service import PartnerService
-from ..partner.state import DeckState as PartnerDeckState, signature as partner_signature
+from ..partner.state import DeckState as PartnerDeckState, signature as partner_signature, track_key as partner_track_key, wave_summary as partner_wave_summary
 from ..video import encoder as video_encoder
 from ..video.session import DeckInfo
 from . import i18n, theme
@@ -255,6 +255,8 @@ class MainWindow(QMainWindow):
         self._partner_name_now = ""
         self._partner_sig = None
         self._partner_sent = 0.0
+        self._deck_wave: dict[str, list[int]] = {}       # deck id -> the loaded track's overview, for the partner
+        self._partner_wave_sent: dict[str, str] = {}     # deck id -> track key already sent to the partner
         self._finishing_videos: list[MixVideoRecorder] = []
         self._saved_dialogs: list = []          # the "recording saved" notes that are open
         self._beat_cache: dict[str, tuple] = {}
@@ -359,6 +361,7 @@ class MainWindow(QMainWindow):
         self.partner_strip.remote_volume_changed.connect(lambda v: setattr(self.audio_engine.mixer, "remote_volume", v))
         self.partner_strip.remote_muted_changed.connect(lambda m: setattr(self.audio_engine.mixer, "remote_muted", m))
         self.partner_strip.remote_cue_changed.connect(lambda c: setattr(self.audio_engine.mixer, "remote_cue", c))
+        self.partner_strip.sync_requested.connect(self._sync_to_partner_deck)
         page_layout.addWidget(self.partner_strip)       # the partner's decks, only while connected
         self._content_host = QVBoxLayout()
         self._content_host.setContentsMargins(0, 0, 0, 0)
@@ -641,6 +644,7 @@ class MainWindow(QMainWindow):
         self._strip_layout.setSpacing(4 if short else self._strip_spacing)
         self._fit_lane_badges(self.wave_strip.height() or 999)
         self.library_widget.set_short(short)
+        self.partner_strip.set_short(short)
 
     ZOOM_STEPS = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128]
 
@@ -1481,12 +1485,29 @@ class MainWindow(QMainWindow):
             info = self._loaded_info.get(deck_id)
             channel = self.audio_engine.mixer.channels[deck_id]
             loaded = bool(snap.loaded and info is not None and deck_id in self._loaded_tracks)
+            grid = self.audio_engine.mixer.decks[deck_id].beat_grid if loaded else None
+            native = float(getattr(snap, 'bpm', 0.0) or 0.0)
             decks.append(PartnerDeckState(
                 deck_id, theme.DECK_LETTERS[deck_id], loaded, bool(snap.playing) and loaded,
                 info.title if loaded else "", info.artist if loaded else "", float(snap.effective_bpm or 0.0),
                 info.key if loaded else "", float(snap.remaining_sec or 0.0), bool(channel.cue_controllers),
-                float(channel.volume)))
+                float(channel.volume),
+                position=float(getattr(snap, 'position_sec', 0.0) or 0.0) if loaded else 0.0,
+                duration=float(getattr(snap, 'duration_sec', 0.0) or 0.0) if loaded else 0.0,
+                rate=(float(snap.effective_bpm) / native) if (loaded and native > 0 and snap.effective_bpm) else 1.0,
+                grid_bpm=float(grid.bpm) if grid else 0.0, grid_first=float(grid.first_beat_sec) if grid else 0.0))
         return decks
+
+    def _sync_to_partner_deck(self, local_deck_id: str, bpm: float, phase: float):
+        """SYNC one of our decks to a partner deck: its tempo, and its place in the beat (once: the two
+        PCs have no phase lock, press again if it drifts)."""
+        deck = self.audio_engine.mixer.decks[local_deck_id]
+        if deck.track is None or deck.beat_grid is None:
+            self.notify(tr("Deck {letter} has no beat grid to sync with", letter=theme.DECK_LETTERS[local_deck_id]),
+                        "warn")
+            return
+        deck.sync_to_bpm(bpm, phase, 1.0)
+        self.notify(tr("Deck {letter} synced to the partner's deck", letter=theme.DECK_LETTERS[local_deck_id]), "done")
 
     def _publish_partner_state(self):
         """Tell the partner what our decks are doing: at once on a change, otherwise twice a second."""
@@ -1504,6 +1525,13 @@ class MainWindow(QMainWindow):
         if sig != self._partner_sig or now - self._partner_sent >= 0.5:
             self._partner_sig, self._partner_sent = sig, now
             service.send_state(decks)
+        for d in decks:           # a track's overview goes once, when it is loaded (and again after a reconnect)
+            key = partner_track_key(d) if d.loaded else ""
+            if not key:
+                self._partner_wave_sent.pop(d.deck_id, None)
+            elif self._partner_wave_sent.get(d.deck_id) != key and self._deck_wave.get(d.deck_id):
+                self._partner_wave_sent[d.deck_id] = key
+                service.send_wave(d.deck_id, key, self._deck_wave[d.deck_id])
 
     def _on_partner_event(self, ev: dict):
         kind = ev.get("type")
@@ -1536,6 +1564,7 @@ class MainWindow(QMainWindow):
         elif kind == "connected":
             self._partner_name_now = ev["peer_name"]
             self._partner_sig = None
+            self._partner_wave_sent.clear()
             self.partner_strip.set_link(ev["peer_name"])
             self.header.set_partner("connected", tr("Partner PC: connected to {name}", name=ev["peer_name"]))
             if dlg is not None:
@@ -1555,7 +1584,9 @@ class MainWindow(QMainWindow):
             if dlg is not None:
                 dlg.set_audio_mode(ev["mode"])
         elif kind == "state":
-            self.partner_strip.set_decks(ev["decks"])
+            self.partner_strip.set_decks(ev["decks"], ev.get("peer_time"), ev.get("arrived"))
+        elif kind == "wave":
+            self.partner_strip.set_wave(ev["deck_id"], ev["key"], ev["peaks"])
         elif kind == "rtt":
             self.partner_strip.set_link(self._partner_name_now, ev["rtt_ms"])
         elif kind == "error":
@@ -3257,11 +3288,13 @@ class MainWindow(QMainWindow):
             peaks = np.frombuffer(peaks_bytes, dtype=np.uint8).reshape(-1, 4)
             bucket_seconds = bucket_size / samplerate
             duration = track.duration_sec or loaded.duration_sec
+            self._deck_wave[deck_id] = partner_wave_summary(peaks[:, 0].tolist())
             for view in wave_views:
                 view.set_waveform(peaks, bucket_seconds, duration)
                 if detail is not None and view.zoomed:
                     view.set_waveform_detail(*detail)
         else:
+            self._deck_wave.pop(deck_id, None)
             for view in wave_views:
                 view.clear()
 

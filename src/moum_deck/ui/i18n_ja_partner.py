@@ -5,6 +5,12 @@ JA_PARTNER = {
     "Partner PC...": "Partner PC...",
     "PARTNER": "PARTNER",
     "SAME TRACK": "同じ曲",
+    "Partner deck {letter}": "相手のデッキ {letter}",
+    "The partner's deck has no beat grid": "相手のデッキにはビートグリッドがありません",
+    "Load a track on one of your decks first": "先にこちらのデッキに曲を読み込んでください",
+    "Sync deck {letter} to this deck": "デッキ {letter} をこのデッキに SYNC",
+    "Deck {letter} has no beat grid to sync with": "デッキ {letter} にはビートグリッドがないので SYNC できません",
+    "Deck {letter} synced to the partner's deck": "デッキ {letter} を相手のデッキに SYNC しました",
     "CUE": "CUE",
     "Look for other moum deck PCs on this network": "同じネットワークにいる別の moum deck を探す",
     "While this is on, this PC announces its name on the local network (LAN or Wi-Fi) and can be connected "
