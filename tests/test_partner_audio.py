@@ -826,3 +826,32 @@ def test_a_suspended_deck_is_silent_and_does_not_advance():
     master, _ = m.tick(512)
     assert not master.any() and m.deck_live[3] is False
     m.suspended = frozenset()
+
+
+def test_a_hidden_deck_never_leads_the_sync_master():
+    from moum_deck.audio.analysis import BeatGrid
+    m = Mixer(["1", "2", "3", "4"])
+    for did, bpm in (("2", 128.0), ("3", 140.0)):
+        d = m.decks[did]
+        d.track = type("T", (), {"duration_sec": 200.0})()
+        d.beat_grid = BeatGrid(bpm, 0.0, 60.0 / bpm)
+    m.decks["3"].playing = True                        # a playing deck 3 would lead before
+    assert m.sync_master_id() == "3"
+    m.suspended = frozenset({"3", "4"})
+    assert m.sync_master_id() == "2"
+
+
+def test_controller_and_key_input_does_not_reach_a_hidden_deck(qtbot):
+    from moum_deck.controllers.actions import Action, ControllerEvent
+    from moum_deck.controllers.session import ControllerSession
+    m = Mixer(["1", "2", "3", "4"])
+    s = ControllerSession("c", m, ("3", "4"))
+    m.suspended = frozenset({"3", "4"})
+    d = m.decks["3"]
+    calls = []
+    d.play_pause_toggle = lambda: calls.append("play")
+    s.handle(ControllerEvent(0, Action.PLAY_PAUSE, 1.0))
+    assert calls == []
+    m.suspended = frozenset()
+    s.handle(ControllerEvent(0, Action.PLAY_PAUSE, 1.0))
+    assert calls == ["play"]

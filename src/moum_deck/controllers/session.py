@@ -65,6 +65,8 @@ class ControllerSession:
             logger.debug("ignored a non-finite controller value: %s", event)
             return
         deck_id = self.deck_ids[event.deck_slot]
+        if deck_id in self.mixer.suspended and not (event.action is Action.CUE and event.value < 0):
+            return          # a deck hidden behind the partner's: nothing moves it (a CUE release still lets go)
         deck = self.mixer.decks[deck_id]
         channel = self.mixer.channels[deck_id]
         a = event.action

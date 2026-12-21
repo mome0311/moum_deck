@@ -128,6 +128,9 @@ def pack_wave(overview: np.ndarray, overview_sec: float, detail: np.ndarray, det
     return [text[i:i + WAVE_PART_CHARS] for i in range(0, len(text), WAVE_PART_CHARS)] or [""]
 
 
+WAVE_DECK_IDS = frozenset({"1", "2", "3", "4"})
+
+
 class WaveAssembler:
     """Puts `wave` parts together, one track per deck; anything out of order, oversized or wrong is dropped."""
 
@@ -143,7 +146,7 @@ class WaveAssembler:
             return None
         deck_id, key = _text(msg.get("deck_id"), 8), _text(msg.get("key"), 160)
         part, parts, data = msg.get("part"), msg.get("parts"), msg.get("data")
-        if not deck_id or not key or not isinstance(data, str) or len(data) > WAVE_PART_CHARS:
+        if deck_id not in WAVE_DECK_IDS or not key or not isinstance(data, str) or len(data) > WAVE_PART_CHARS:
             return None
         if any(isinstance(v, bool) or not isinstance(v, int) for v in (part, parts)) \
                 or not 1 <= parts <= MAX_WAVE_PARTS or not 0 <= part < parts:

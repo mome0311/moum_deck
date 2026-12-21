@@ -916,3 +916,13 @@ def test_a_bad_clock_value_from_the_partner_is_dropped_not_passed_on(pair):
     assert wait_for(lambda: sum(1 for e in b.events if e["type"] == "state") == 6)
     times = [e["peer_time"] for e in b.events if e["type"] == "state"]
     assert times == [None, None, None, None, None, 5.5]
+
+
+def test_the_wave_assembler_only_keeps_the_four_deck_ids():
+    from moum_deck.partner.state import WaveAssembler
+    asm = WaveAssembler()
+    for i in range(3000):
+        asm.add({"deck_id": f"x{i}", "key": "k", "part": 0, "parts": 2, "data": "AAAA"})
+    assert not asm._open
+    asm.add({"deck_id": "3", "key": "k", "part": 0, "parts": 2, "data": "AAAA"})
+    assert list(asm._open) == ["3"]

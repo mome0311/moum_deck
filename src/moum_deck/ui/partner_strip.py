@@ -3,7 +3,7 @@ decks themselves are decks 3 and 4 of this window (see MainWindow), so the band 
 when both PCs hold the same piece, so the two DJs do not play the same record."""
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
@@ -17,6 +17,8 @@ STRIP_H_SHORT = 32     # 1366x768 and the like
 
 
 class PartnerStrip(QWidget):
+    changed = Signal()      # the name, the round-trip time or the same-track warning changed
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFixedHeight(STRIP_H)
@@ -35,22 +37,42 @@ class PartnerStrip(QWidget):
         self.rtt_ms = rtt_ms
         if not name:
             self.decks = []
-        self.setVisible(bool(name))
+        self._show()
         self.update()
+        self.changed.emit()
 
     def set_short(self, short: bool):
         """A short window (1366x768): a thinner band."""
         if short != self.short:
             self.short = short
-            self.setFixedHeight(STRIP_H_SHORT if short else STRIP_H)
+            self._show()
+            self.changed.emit()
+
+    def _show(self):
+        """A short window (1366x700) has no height for a band: the header carries the name instead (chip_text)."""
+        self.setVisible(bool(self.name) and not self.short)
+
+    def chip_text(self) -> str:
+        """The one-line form for the header on a short screen ('' = nothing to show or the band is shown)."""
+        if not self.name or not self.short:
+            return ""
+        text = f"{tr('PARTNER')}  {self.name}"
+        if self.rtt_ms is not None:
+            text += f"  {self.rtt_ms:.0f} ms"
+        same = self.duplicates()
+        if same:
+            text += "  ⚠ " + tr("SAME TRACK") + " " + ", ".join(f"{a}={b}" for a, b in same)
+        return text
 
     def set_decks(self, decks: list[DeckState]):
         self.decks = list(decks)
         self.update()
+        self.changed.emit()
 
     def set_mine(self, decks: list[DeckState]):
         """Our own decks, to spot a track both PCs hold."""
         self.mine = list(decks)
+        self.changed.emit()
 
     def duplicates(self) -> list[tuple[str, str]]:
         """(our deck letter, the letter the partner's deck has here: C or D) of every piece both PCs hold."""

@@ -364,6 +364,7 @@ class MainWindow(QMainWindow):
         page_layout.addWidget(self.header)
         self.partner_strip = PartnerStrip()
         page_layout.addWidget(self.partner_strip)       # the partner's decks, only while connected
+        self.partner_strip.changed.connect(self._refresh_partner_chip)
         self._content_host = QVBoxLayout()
         self._content_host.setContentsMargins(0, 0, 0, 0)
         page_layout.addLayout(self._content_host, 1)
@@ -661,6 +662,11 @@ class MainWindow(QMainWindow):
         self._fit_lane_badges(self.wave_strip.height() or 999)
         self.library_widget.set_short(short)
         self.partner_strip.set_short(short)
+
+    def _refresh_partner_chip(self):
+        text = self.partner_strip.chip_text()
+        self.header.partner_chip.setText(text)
+        self.header.partner_chip.setVisible(bool(text))
 
     ZOOM_STEPS = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64, 96, 128]
 
@@ -1074,6 +1080,8 @@ class MainWindow(QMainWindow):
             self._key_shortcuts.append(shortcut)
 
     def _run_key_action(self, deck_id: str, action_name: str):
+        if deck_id in self.audio_engine.mixer.suspended:
+            return          # decks 3 and 4 are the partner's while connected: our hidden ones do not move
         deck = self.audio_engine.mixer.decks[deck_id]
         if action_name == "play_pause":
             deck.play_pause_toggle()

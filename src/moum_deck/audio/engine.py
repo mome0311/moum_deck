@@ -252,6 +252,8 @@ class Mixer:
         next deck in this order takes over automatically."""
         best = None
         for deck_id, d in self.decks.items():
+            if deck_id in self.suspended:        # hidden behind the partner's deck: it cannot lead
+                continue
             if d.track is None or not d.beat_grid or d.beat_grid.bpm <= 0:
                 continue
             key = (0, d.play_stamp) if d.playing else (1, d.load_stamp)

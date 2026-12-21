@@ -128,6 +128,8 @@ class HeaderWidget(QWidget):
         self.update_button.dot_color = theme.S2
         self.update_button.clicked.connect(self.update_clicked)
         self.update_button.setVisible(False)
+        self.partner_chip = label("", 12, 700)            # the partner's name on a short screen (no band there)
+        self.partner_chip.setVisible(False)
         self.partner_dot = Dot(theme.SOFT, 12)            # Partner PC: grey = looking, green = connected
         self.partner_dot.setVisible(False)
         self.settings_button = GearPill(44)               # the Settings menu (the gear replaces the "Settings" pill)
@@ -153,6 +155,8 @@ class HeaderWidget(QWidget):
         ctrl.addWidget(self.controller_status["slot1"])
         ctrl.addWidget(self.controller_status["slot2"])
         lay.addLayout(ctrl)
+        lay.addSpacing(12)
+        lay.addWidget(self.partner_chip)
         lay.addStretch(1)
         seg = QHBoxLayout()
         seg.setSpacing(10)

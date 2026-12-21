@@ -114,3 +114,25 @@ def test_going_back_to_a_tall_window_restores_the_spacing(qtbot):
         assert w.library_widget.search_box.height() == 38
     finally:
         _close(w)
+
+
+def test_four_decks_with_a_partner_fit_a_1366x700_window_and_the_name_moves_to_the_header(qtbot):
+    from moum_deck.partner import protocol as pr
+    w = _window(qtbot, 2, "columns", (1366, 700))
+    try:
+        w._partner = type("S", (), {"connected": True, "send_state": lambda *a: None,
+                                    "send_wave": lambda *a: None, "stop": lambda *a: None})()
+        w._on_partner_event({"type": "connected", "peer_id": pr.new_id(), "peer_name": "Bob PC", "role": "initiator"})
+        for _ in range(2):
+            w.resize(1366, 700)
+            qtbot.wait(150)
+        assert w._partner_decks_on and w.minimumSizeHint().height() <= 700 and w.height() == 700
+        assert _rows(w) >= 2.0, f"{_rows(w):.1f} rows"
+        assert not w.partner_strip.isVisible()
+        assert w.header.partner_chip.isVisible() and "Bob PC" in w.header.partner_chip.text()
+        w.resize(1920, 1080)
+        qtbot.wait(150)
+        assert w.partner_strip.isVisible() and not w.header.partner_chip.isVisible()
+    finally:
+        w._partner = None
+        _close(w)
