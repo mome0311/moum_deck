@@ -41,6 +41,11 @@ JA_PARTNER = {
     "Send my decks to the partner": "自分のデッキを相手へ送る",
     "Receive the partner's decks (as mixer channels)": "相手のデッキを受け取る（ミキサーのチャンネルとして使う）",
     "Partner": "相手",
+    "Line one of your decks up with this deck": "自分のデッキをこのデッキに合わせる",
+    "Sync a deck of mine to deck {letter}": "デッキ {letter} に自分のデッキを合わせる",
+    "Deck {letter}": "デッキ {letter}",
+    "Deck {letter} is the partner's while it is connected": "接続中、デッキ {letter} は相手のデッキです",
+    "Decks C and D are the partner's": "デッキ C・D は相手のデッキです",
     "{name}: master": "{name}: マスター",
     "{name}: deck {letter}": "{name}: デッキ {letter}",
     "Crossfader: not assigned (–), A side or B side. Click to change.":

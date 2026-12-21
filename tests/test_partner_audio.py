@@ -616,19 +616,23 @@ def test_main_window_wires_the_partner_audio_into_the_engine_and_the_mixer(qtbot
         assert w._partner_audio_text() == ""                                                  # nothing going on
         w._partner_audio.mode = "receive"
         assert "Waiting" in w._partner_audio_text()
-        # the partner's decks arrive: one strip each, to the right of ours, with the same controls
-        audio, mixer = w._partner_audio, w.audio_engine.mixer
-        audio.receiver = object()                                                              # "receiving" (no sockets here)
-        for channel in (1, 2):
-            audio.jitter_for(channel).write_packet(7, 0, 44100, np.zeros((256, 2), dtype=np.float32))
-        assert audio.channels() == [1, 2]
         two = w.mixer_widget.width()
-        w._on_partner_event({"type": "audio_mode", "mode": "receive"})
+        # a partner connects: its decks are channels C and D at once (silent until its audio comes in)
+        audio, mixer = w._partner_audio, w.audio_engine.mixer
+        w._partner = type("S", (), {"connected": True, "send_state": lambda *a: None, "send_wave": lambda *a: None,
+                                  "stop": lambda *a: None})()
+        w._on_partner_event({"type": "connected", "peer_id": pr.new_id(), "peer_name": "Bob PC", "role": "initiator"})
         assert list(mixer.remote_channels) == ["P1", "P2"] and w.mixer_widget.remote_keys == ["P1", "P2"]
         strip = w.mixer_widget.channel_strips["P1"]
-        assert strip.isVisible() and strip.xf_button is not None and strip.badge.letter == "PA"
-        assert w.mixer_widget.channel_strips["P2"].badge.letter == "PB"
+        assert strip.isVisible() and strip.xf_button is not None and strip.badge.letter == "C"
+        assert w.mixer_widget.channel_strips["P2"].badge.letter == "D"
         assert not w.mixer_widget.channel_strips["A"].remote and w.mixer_widget.channel_strips["A"].xf_button is None
+        # an older partner sends its master: one more strip, "P", at the right
+        audio.receiver = object()                                                              # "receiving" (no sockets here)
+        audio.jitter_for(0).write_packet(7, 0, 44100, np.zeros((256, 2), dtype=np.float32))
+        w._sync_remote_channels()
+        assert w.mixer_widget.remote_keys == ["P1", "P2", "P0"] and list(mixer.remote_channels) == ["P1", "P2", "P0"]
+        assert w.mixer_widget._order[-1] == "P0" and w.mixer_widget.remote_extra_width() == w.mixer_widget.REMOTE_STRIP_W
         # the on-screen controls drive the partner's channel
         strip.volume_changed.emit(0.3)
         strip.gain_changed.emit(0.25)
@@ -648,13 +652,14 @@ def test_main_window_wires_the_partner_audio_into_the_engine_and_the_mixer(qtbot
         ch.volume = 0.9
         w._sync_mixer_from_engine(["1", "2"])
         assert abs(strip.volume.value() - 0.9) < 0.01
-        # receiving stops: the strips go, the mixer is as before
+        # the partner goes: the strips go, the mixer is as before
         audio.receiver = None
-        w._on_partner_event({"type": "audio_mode", "mode": "off"})
+        w._on_partner_event({"type": "disconnected", "reason": "bye"})
         assert not mixer.remote_channels and not w.mixer_widget.remote_keys
-        assert not w.mixer_widget.channel_strips["P1"].isVisible()
+        assert not w.mixer_widget.channel_strips["P1"].isVisible() and w.mixer_widget.channel_strips["C"].isVisible() is False
         assert w.mixer_widget.width() == two
     finally:
+        w._partner = None
         w._partner_audio.receiver = None
         w._partner_audio.mode = "off"
         w._partner_audio.stop_all()
@@ -783,7 +788,41 @@ def test_an_older_receiver_gets_the_master_and_the_mode_resets():
         assert a.audio.deck_mode is False
         b.service.set_audio_mode("receive")
         assert wait_for2(lambda: a.audio.deck_mode)
+        assert a.audio.want_channels == {1, 2}                                             # it shows two of our decks only
         b.service.set_audio_mode("off")
         assert wait_for2(lambda: not a.audio.deck_mode)
+        assert a.audio.want_channels is None
     finally:
         _stop(a, b)
+
+
+def test_only_the_decks_the_receiver_shows_are_sent():
+    audio = pa.PartnerAudio(44100)
+    pushed = []
+
+    class Sender:
+        def push(self, block, channel=0):
+            pushed.append(channel)
+    audio.sender = Sender()
+    block = np.zeros((64, 2), dtype=np.float32)
+    live = {1: True, 2: True, 3: True, 4: True}
+    audio.push_decks({c: block for c in (1, 2, 3, 4)}, live, now=1.0)
+    assert pushed == [1, 2, 3, 4]                                                          # nothing said: all
+    pushed.clear()
+    audio.want_channels = {1, 2}
+    audio.push_decks({c: block for c in (1, 2, 3, 4)}, live, now=2.0)
+    assert pushed == [1, 2]
+
+
+def test_a_suspended_deck_is_silent_and_does_not_advance():
+    import numpy as np
+    m = Mixer(["1", "2", "3", "4"])
+    m.limiter_enabled = False
+    sr = m.samplerate
+    d = m.decks["3"]
+    d.track = type("T", (), {"samples": np.ones((sr * 5, 2), dtype=np.float32), "duration_sec": 5.0, "samplerate": sr})()
+    d.playing = True
+    m.suspended = frozenset({"3", "4"})
+    master, _ = m.tick(512)
+    assert not master.any() and m.deck_live[3] is False
+    m.suspended = frozenset()

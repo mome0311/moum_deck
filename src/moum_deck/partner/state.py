@@ -2,9 +2,14 @@
 re-checked here: strings are cut, numbers made finite and clamped, at most four decks."""
 from __future__ import annotations
 
+import base64
 import math
 import re
+import struct
+import zlib
 from dataclasses import asdict, dataclass
+
+import numpy as np
 
 MAX_DECKS = 4
 _TEXT = 120
@@ -73,35 +78,106 @@ def clean_decks(raw) -> list[DeckState]:
     return out
 
 
-WAVE_POINTS = 400                      # points of a track's overview sent to the partner (about 1.6 KB)
-
-
 def track_key(d: DeckState) -> str:
     """What identifies a track on the wire (the partner's deck ids mean nothing here): artist - title, length."""
     return f"{_norm(d)}|{round(d.duration)}"
 
 
-def wave_summary(peaks, points: int = WAVE_POINTS) -> list[int]:
-    """The loudest value of each stretch of `peaks` (a sequence or array of 0..255), `points` long."""
-    n = len(peaks)
-    if n == 0:
-        return []
-    points = min(points, n)
-    out = []
-    for i in range(points):
-        a, b = i * n // points, max(i * n // points + 1, (i + 1) * n // points)
-        out.append(int(max(peaks[a:b])))
-    return out
+# ---- a track's waveform for the partner's screen ------------------------------------------------------
+# The overview (the whole track in one lane) is (m, 4) uint8 [peak, low, mid, high]; the zoom lanes' fine data
+# is (n, 6) uint8 [peak l/m/h, rms l/m/h] - the layouts of audio/analysis.compute_display_waveform. Both are
+# pooled down before they are sent (the zoom data from ~1380 to ~100 columns a second), packed, compressed and
+# cut into lines of at most WAVE_PART_CHARS characters; the receiver puts them together again.
+OVERVIEW_COLUMNS = 1600                # the overview lane is never wider than this many pixels
+DETAIL_PER_SEC = 100.0                 # zoom columns per second sent
+MAX_DETAIL_COLUMNS = 60000             # 10 minutes at 100/s; longer tracks are sent coarser
+WAVE_PART_CHARS = 40000                # base64 characters in one message (a line may not pass 64 KiB)
+MAX_WAVE_PARTS = 48
+MAX_WAVE_RAW = 2 * 1024 * 1024         # what a wave may expand to
+_WAVE_HEAD = struct.Struct("<2sHIff")  # magic, overview columns, detail columns, overview s/column, detail s/column
 
 
-def clean_wave(raw) -> tuple[str, str, list[int]] | None:
-    """(deck_id, track key, points) of a `wave` message, or None when it is not one."""
-    if not isinstance(raw, dict) or not isinstance(raw.get("peaks"), list):
+def _pool(a: np.ndarray, columns: int, how: str) -> np.ndarray:
+    """`a` (rows, k) reduced to at most `columns` rows by max or mean over equal stretches."""
+    n = len(a)
+    if n <= columns:
+        return a
+    edges = (np.arange(columns + 1, dtype=np.int64) * n) // columns
+    reduce = np.maximum.reduceat if how == "max" else np.add.reduceat
+    out = reduce(a.astype(np.uint16 if how == "mean" else a.dtype), edges[:-1], axis=0)
+    if how == "mean":
+        out = out // np.maximum(1, np.diff(edges))[:, None]
+    return out.astype(np.uint8)
+
+
+def pack_wave(overview: np.ndarray, overview_sec: float, detail: np.ndarray, detail_sec: float) -> list[str]:
+    """The messages' data fields (base64 text, in order) of one track's waveform."""
+    ov = _pool(np.asarray(overview, dtype=np.uint8).reshape(-1, 4), OVERVIEW_COLUMNS, "max")
+    ov_sec = overview_sec * (len(overview) / max(1, len(ov)))
+    det = np.asarray(detail, dtype=np.uint8).reshape(-1, 6)
+    want = int(min(MAX_DETAIL_COLUMNS, max(1, len(det) * detail_sec * DETAIL_PER_SEC)))
+    pooled = np.empty((min(want, len(det)), 6), dtype=np.uint8)
+    if len(det) > want:
+        pooled[:, :3] = _pool(det[:, :3], want, "max")
+        pooled[:, 3:] = _pool(det[:, 3:], want, "mean")
+    else:
+        pooled = det
+    det_sec = detail_sec * (len(det) / max(1, len(pooled)))
+    raw = _WAVE_HEAD.pack(b"W2", len(ov), len(pooled), ov_sec, det_sec) + ov.tobytes() + pooled.tobytes()
+    text = base64.b64encode(zlib.compress(raw, 6)).decode("ascii")
+    return [text[i:i + WAVE_PART_CHARS] for i in range(0, len(text), WAVE_PART_CHARS)] or [""]
+
+
+class WaveAssembler:
+    """Puts `wave` parts together, one track per deck; anything out of order, oversized or wrong is dropped."""
+
+    def __init__(self):
+        self._open: dict[str, dict] = {}
+
+    def reset(self):
+        self._open.clear()
+
+    def add(self, msg) -> tuple[str, str, np.ndarray, float, np.ndarray, float] | None:
+        """(deck_id, key, overview, overview s/col, detail, detail s/col) when the last part arrived, else None."""
+        if not isinstance(msg, dict):
+            return None
+        deck_id, key = _text(msg.get("deck_id"), 8), _text(msg.get("key"), 160)
+        part, parts, data = msg.get("part"), msg.get("parts"), msg.get("data")
+        if not deck_id or not key or not isinstance(data, str) or len(data) > WAVE_PART_CHARS:
+            return None
+        if any(isinstance(v, bool) or not isinstance(v, int) for v in (part, parts)) \
+                or not 1 <= parts <= MAX_WAVE_PARTS or not 0 <= part < parts:
+            return None
+        cur = self._open.get(deck_id)
+        if part == 0:
+            cur = self._open[deck_id] = {"key": key, "parts": parts, "data": [data]}
+        elif cur is None or cur["key"] != key or cur["parts"] != parts or len(cur["data"]) != part:
+            self._open.pop(deck_id, None)                          # a gap or another track: start again at part 0
+            return None
+        else:
+            cur["data"].append(data)
+        if len(cur["data"]) < parts:
+            return None
+        del self._open[deck_id]
+        return _unpack_wave(deck_id, key, "".join(cur["data"]))
+
+
+def _unpack_wave(deck_id: str, key: str, text: str):
+    try:
+        d = zlib.decompressobj()
+        raw = d.decompress(base64.b64decode(text, validate=True), MAX_WAVE_RAW)
+        if d.unconsumed_tail or len(raw) < _WAVE_HEAD.size:
+            return None
+        magic, m, n, ov_sec, det_sec = _WAVE_HEAD.unpack_from(raw)
+        if magic != b"W2" or m < 1 or n < 1 or len(raw) != _WAVE_HEAD.size + m * 4 + n * 6:
+            return None
+        if not (math.isfinite(ov_sec) and math.isfinite(det_sec) and 0 < ov_sec < 60 and 0 < det_sec < 60):
+            return None
+        body = np.frombuffer(raw, dtype=np.uint8, offset=_WAVE_HEAD.size)
+        return (deck_id, key, body[:m * 4].reshape(m, 4).copy(), float(ov_sec),
+                body[m * 4:].reshape(n, 6).copy(), float(det_sec))
+    except (ValueError, zlib.error):
         return None
-    peaks = [int(_num(v, 0, 255)) for v in raw["peaks"][:WAVE_POINTS]]
-    key = _text(raw.get("key"), 160)
-    deck_id = _text(raw.get("deck_id"), 8)
-    return (deck_id, key, peaks) if deck_id and key and peaks else None
 
 
 class PeerClock:

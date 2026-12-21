@@ -403,6 +403,7 @@ class PartnerAudio:
         self.jitter = JitterBuffer(samplerate)  # channel 0: the partner's master
         self.jitters: dict[int, JitterBuffer] = {MASTER_CHANNEL: self.jitter}   # copy-on-write: read by the mixer thread
         self.deck_mode = False                  # the receiver wants our decks one by one (it said so)
+        self.want_channels: set[int] | None = None   # ... and only these (it shows two of them); None: all
         self._hold: dict[int, float] = {}       # deck channel -> when it last made sound (sender side)
         self.sender: AudioSender | None = None
         self.receiver: AudioReceiver | None = None
@@ -424,6 +425,8 @@ class PartnerAudio:
             return
         now = time.monotonic() if now is None else now
         for channel, block in blocks.items():
+            if self.want_channels is not None and channel not in self.want_channels:
+                continue
             if live.get(channel):
                 self._hold[channel] = now
             elif now - self._hold.get(channel, -1e9) > DECK_HOLD_SEC:

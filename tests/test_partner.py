@@ -430,7 +430,7 @@ def test_partner_strip_shows_only_while_connected_and_marks_a_shared_track(qtbot
     strip.set_decks([DeckState("1", "A", True, True, "Song", "Artist", 124.0, "8A", 100.0),
                      DeckState("2", "B", False)])
     strip.set_mine([DeckState("1", "A", True, False, "SONG", "artist")])
-    assert strip.duplicate(strip.decks[0]) and not strip.duplicate(strip.decks[1])
+    assert strip.duplicates() == [("A", "C")]                  # our A and the partner's deck 1, which is our C here
     assert strip.grab().width() > 0                                                      # paints without errors
     strip.set_decks([])
     strip.grab()
@@ -597,21 +597,21 @@ def test_an_unexpected_error_while_connecting_out_frees_the_connection_slot(pair
     assert wait_for(lambda: "connected" in a.kinds())
 
 
-# ---- the partner's waveform and SYNC to the partner's deck ------------------------------------
+# ---- the partner's decks as our decks 3 and 4 -----------------------------------------------------------------
+def _fake_wave(columns_overview=3000, seconds=200.0, detail_per_sec=1380):
+    import numpy as np
+    rng = np.random.default_rng(1)
+    overview = rng.integers(0, 256, (columns_overview, 4), dtype=np.uint8)
+    detail = rng.integers(0, 256, (int(seconds * detail_per_sec), 6), dtype=np.uint8)
+    return overview, seconds / columns_overview, detail, 1.0 / detail_per_sec
+
+
 def test_position_and_grid_from_the_network_are_cleaned_and_old_partners_still_work():
-    from moum_deck.partner.state import clean_wave, wave_summary
     a = clean_decks([{"deck_id": "1", "position": -3, "duration": 1e9, "rate": 99, "grid_bpm": 500,
                       "grid_first": float("nan")}])[0]
     assert (a.position, a.duration, a.rate, a.grid_bpm, a.grid_first) == (0.0, 86400.0, 4.0, 400.0, 0.0)
     old = clean_decks([{"deck_id": "1", "loaded": True, "title": "x", "bpm": 120}])[0]       # no new fields at all
     assert (old.position, old.rate, old.grid_bpm) == (0.0, 1.0, 0.0)
-    assert clean_wave({"deck_id": "1", "key": "a - b|200", "peaks": [0, 300, -5, "x", 128]}) == \
-        ("1", "a - b|200", [0, 255, 0, 0, 128])
-    assert clean_wave({"deck_id": "1", "key": "k", "peaks": "no"}) is None and clean_wave(None) is None
-    assert clean_wave({"deck_id": "", "key": "k", "peaks": [1]}) is None
-    assert len(clean_wave({"deck_id": "1", "key": "k", "peaks": list(range(255)) * 5})[2]) == 400
-    assert wave_summary([1, 9, 3, 4], 2) == [9, 4] and wave_summary([], 5) == []
-    assert len(wave_summary(list(range(5000)))) == 400
 
 
 def test_the_partners_clock_and_beat_are_placed_on_our_clock():
@@ -630,70 +630,198 @@ def test_the_partners_clock_and_beat_are_placed_on_our_clock():
     assert position_now(d, 50.0, 52.0) == 10.0                                          # a stopped deck stays
     d.playing = True
     assert abs(effective_bpm(d) - 126.0) < 1e-9
-    period = 0.5
-    expected = ((10.0 + 2.1 - 0.25) / period) % 1.0
+    expected = ((10.0 + 2.1 - 0.25) / 0.5) % 1.0
     assert abs(beat_phase_now(d, 50.0, 52.0) - expected) < 1e-9
     d.grid_bpm = 0.0
     assert beat_phase_now(d, 50.0, 52.0) is None and effective_bpm(d) == d.bpm
 
 
+def test_a_waveform_is_pooled_packed_and_put_together_again():
+    import numpy as np
+    from moum_deck.partner.state import MAX_DETAIL_COLUMNS, OVERVIEW_COLUMNS, WaveAssembler, pack_wave
+    ov, ov_sec, det, det_sec = _fake_wave()
+    parts = pack_wave(ov, ov_sec, det, det_sec)
+    assert all(len(p) <= 40000 for p in parts)
+    asm = WaveAssembler()
+    got = None
+    for i, data in enumerate(parts):
+        got = asm.add({"deck_id": "1", "key": "k", "part": i, "parts": len(parts), "data": data})
+        assert (got is None) == (i < len(parts) - 1)
+    deck_id, key, o, o_sec, d, d_sec = got
+    assert (deck_id, key) == ("1", "k")
+    assert len(o) == OVERVIEW_COLUMNS and abs(o_sec * len(o) - ov_sec * len(ov)) < 1e-3      # same span, fewer columns
+    assert abs(d_sec - 0.01) < 0.001 and abs(d_sec * len(d) - 200.0) < 0.5                    # about 100 columns a second
+    assert o.dtype == np.uint8 and d.shape[1] == 6
+    assert int(o[:, 0].max()) == int(ov[:, 0].max())                                         # the loudest peak survives
+    # a short track: the overview as it is, the fine data at 100 a second
+    small = pack_wave(ov[:100], 0.1, det[:500], 0.001)
+    got = WaveAssembler().add({"deck_id": "2", "key": "s", "part": 0, "parts": len(small), "data": small[0]}) \
+        if len(small) == 1 else None
+    assert got is not None and len(got[2]) == 100 and len(got[4]) == 50
+    # a very long track is sent coarser, never past the cap
+    long_det = np.zeros((MAX_DETAIL_COLUMNS * 3 * 14, 6), dtype=np.uint8)
+    long_parts = pack_wave(ov, 1.0, long_det, 1.0 / 1380)
+    asm = WaveAssembler()
+    for i, data in enumerate(long_parts):
+        got = asm.add({"deck_id": "1", "key": "long", "part": i, "parts": len(long_parts), "data": data})
+    assert len(got[4]) <= MAX_DETAIL_COLUMNS
+
+
+def test_wave_parts_that_are_wrong_are_dropped():
+    import base64
+    import zlib
+    from moum_deck.partner.state import WaveAssembler, pack_wave
+    ov, ov_sec, det, det_sec = _fake_wave(seconds=20.0)
+    parts = pack_wave(ov, ov_sec, det, det_sec)
+    msg = lambda i, **kw: dict({"deck_id": "1", "key": "k", "part": i, "parts": max(2, len(parts)), "data": "x"}, **kw)  # noqa: E731
+    asm = WaveAssembler()
+    for bad in (None, "x", {}, msg(0, deck_id=""), msg(0, key=""), msg(0, part=True), msg(0, part=-1),
+                msg(0, parts=0), msg(0, parts=9999), msg(5), msg(0, data=5), msg(0, data="x" * 50000), msg(1)):
+        assert asm.add(bad) is None
+    # garbage that is the right shape: refused when it is complete, and nothing is left open
+    assert asm.add({"deck_id": "1", "key": "k", "part": 0, "parts": 1, "data": "!!!notbase64"}) is None
+    assert asm.add({"deck_id": "1", "key": "k", "part": 0, "parts": 1, "data": base64.b64encode(b"hello").decode()}) is None
+    bomb = base64.b64encode(zlib.compress(b"\0" * (5 * 1024 * 1024))).decode()
+    assert len(bomb) < 40000 and asm.add({"deck_id": "1", "key": "k", "part": 0, "parts": 1, "data": bomb}) is None
+    # a gap, or another track in the middle, starts it over
+    if len(parts) >= 2:
+        asm.add({"deck_id": "1", "key": "k", "part": 0, "parts": len(parts), "data": parts[0]})
+        assert asm.add({"deck_id": "1", "key": "other", "part": 1, "parts": len(parts), "data": parts[1]}) is None
+        assert asm.add({"deck_id": "1", "key": "k", "part": 1, "parts": len(parts), "data": parts[1]}) is None
+    asm.reset()
+
+
 def test_state_and_wave_cross_the_wire_with_the_senders_clock(pair):
+    from moum_deck.partner.state import pack_wave
     a, b = pair
     b.auto_pin = lambda: (wait_for(lambda: a.pin is not None) and a.pin)
     assert dial(b, a)
     assert wait_for(lambda: "connected" in a.kinds() and "connected" in b.kinds())
     a.service.send_state([DeckState("1", "A", True, True, "Song A", "Artist", 124.0, "8A", 90.0,
                                     position=33.5, duration=240.0, rate=1.02, grid_bpm=121.5, grid_first=0.4)])
-    a.service.send_wave("1", "artist - song a|240", [0, 10, 255, 128])
+    ov, ov_sec, det, det_sec = _fake_wave()
+    parts = pack_wave(ov, ov_sec, det, det_sec)
+    a.service.send_wave("1", "artist - song a|240", parts)
     assert wait_for(lambda: b.last("state") is not None and b.last("wave") is not None)
     got = b.last("state")["decks"][0]
     assert (got.position, got.duration, got.rate, got.grid_bpm, got.grid_first) == (33.5, 240.0, 1.02, 121.5, 0.4)
     assert isinstance(b.last("state")["peer_time"], float) and b.last("state")["arrived"] > 0
     wave = b.last("wave")
-    assert (wave["deck_id"], wave["key"], wave["peaks"]) == ("1", "artist - song a|240", [0, 10, 255, 128])
-    a.service.send_wave("1", "k", "garbage")                                              # a bad overview is dropped
+    assert (wave["deck_id"], wave["key"]) == ("1", "artist - song a|240")
+    assert wave["overview"].shape == (1600, 4) and wave["detail"].shape[1] == 6 and wave["detail_sec"] > 0
+    a.service.send_wave("1", "k", ["!!!"])                                                 # a bad one is dropped
     a.service.send_state([DeckState("1", "A", True)])
-    assert wait_for(lambda: len(b.events) > 0) and b.last("wave")["key"] == "artist - song a|240"
+    assert wait_for(lambda: sum(1 for e in b.events if e["type"] == "state") == 2)
+    assert sum(1 for e in b.events if e["type"] == "wave") == 1
 
 
-def test_partner_strip_draws_the_partners_waveform_and_syncs_a_deck_to_it(qtbot, monkeypatch):
-    import time as _time
-
-    from moum_deck.partner.state import track_key
-    from moum_deck.ui import partner_strip as ps
-    strip = ps.PartnerStrip()
-    qtbot.addWidget(strip)
-    strip.resize(1200, ps.STRIP_H)
-    strip.show()
-    strip.set_link("Bob PC", 20.0)
-    theirs = DeckState("1", "A", True, True, "Song", "Artist", 126.0, "8A", 100.0,
-                       position=60.0, duration=240.0, rate=1.05, grid_bpm=120.0, grid_first=0.0)
-    now = _time.monotonic()
-    strip.set_decks([theirs], peer_time=500.0, arrived=now)
-    blank = strip.grab().toImage()
-    strip.set_wave("1", track_key(theirs), [int(40 + 200 * (i % 7) / 7) for i in range(400)])
-    drawn = strip.grab().toImage()
-    assert blank != drawn                                                                 # the waveform is on the strip
-    strip.set_wave("1", "another track|1", [255] * 400)                                   # an overview of another track
-    assert strip.grab().toImage() == blank                                                # is not drawn
-    bpm, phase = strip.sync_target(theirs)
+def test_a_partner_deck_becomes_a_snapshot_beats_and_a_sync_target():
+    import time as _t
+    from moum_deck.partner.view import LOCAL_FOR_PARTNER, RemoteDeckView
+    assert LOCAL_FOR_PARTNER == {"1": "3", "2": "4"}
+    view = RemoteDeckView("3")
+    assert not view.loaded and view.snapshot().loaded is False and view.beats() == ([], 0)
+    assert view.sync_target() is None
+    now = _t.monotonic()
+    d = DeckState("1", "A", True, True, "Song", "Artist", 126.0, "8A", 100.0,
+                  position=60.0, duration=240.0, rate=1.05, grid_bpm=120.0, grid_first=0.25)
+    view.update(d, now)
+    snap = view.snapshot(now + 2.0)
+    assert snap.loaded and snap.playing and abs(snap.position_sec - 62.1) < 1e-6 and snap.duration_sec == 240.0
+    assert abs(snap.effective_bpm - 126.0) < 1e-9 and snap.musical_key == "8A" and abs(snap.remaining_sec - 177.9) < 1e-6
+    assert abs(1.0 + snap.tempo_percent * snap.pitch_range - 1.05) < 1e-9                  # the widgets' own rate formula
+    beats, bar = view.beats()
+    assert abs(beats[1] - beats[0] - 0.5) < 1e-9 and len(beats) > 400
+    assert view.beats()[0] is beats                                                         # cached while the grid stands
+    bpm, phase = view.sync_target()
     assert abs(bpm - 126.0) < 1e-9 and 0.0 <= phase < 1.0
-    asked = []
-    strip.sync_requested.connect(lambda deck, b, ph: asked.append((deck, b, ph)))
-    strip._emit_sync("2", theirs)
-    assert asked and asked[0][0] == "2" and abs(asked[0][1] - 126.0) < 1e-9
-    theirs.grid_bpm = 0.0
-    assert strip.sync_target(theirs) is None
-    asked.clear()
-    strip._emit_sync("2", theirs)
-    assert not asked                                                                      # no grid: nothing to sync to
-    strip.set_link(None)
-    assert strip.waves == {} and not strip._tick.isActive()
-    strip.set_short(True)
-    assert strip.height() == ps.STRIP_H_SHORT
+    d.playing = False
+    view.update(d, now)
+    assert view.snapshot(now + 50).position_sec == 60.0                                    # a stopped deck stays
+    assert view.key and view.set_wave(view.key, ("o",)) and not view.set_wave("another|1", ("o",))
+    d.grid_bpm = 0.0
+    view.update(d, now)
+    assert view.sync_target() is None and view.beats() == ([], 0)
 
 
-def test_main_window_sends_the_overview_once_and_syncs_a_deck_to_the_partner(qtbot):
+def _close_window(w):
+    w._partner = None
+    w._partner_audio.receiver = None
+    w._partner_audio.mode = "off"
+    w._partner_audio.stop_all()
+    _close(w)
+
+
+def test_a_connected_partner_takes_decks_3_and_4_and_the_mixers_channels_c_and_d(qtbot):
+    import time as _t
+    from moum_deck.partner.state import pack_wave, track_key
+    from moum_deck.ui.main_window import MainWindow
+    w = MainWindow()
+    try:
+        w.show()
+        assert w.settings.deck_count == 2 and not w._partner_decks_on
+        mixer = w.audio_engine.mixer
+        svc = _FakeService()
+        w._partner = svc
+        w._on_partner_event({"type": "connected", "peer_id": pr.new_id(), "peer_name": "Bob PC", "role": "initiator"})
+        # four decks on screen without touching the setting; decks 3, 4 are the partner's and read-only
+        assert w._partner_decks_on and w._four() and w.settings.deck_count == 2
+        assert w.header.deck_segment.current() == "4"
+        assert list(w._remote_decks) == ["3", "4"] and mixer.suspended == frozenset({"3", "4"})
+        for deck_id in ("3", "4"):
+            dw = w.deck_widgets[deck_id]
+            assert dw.isVisible() and dw.remote and not dw.play_button.isEnabled() and not dw.cue_button.isEnabled()
+            assert not dw.jog_wheel.isEnabled() and not all(p.isEnabled() for p in dw.pad_buttons)
+            assert dw.sync_toggle.isEnabled()                                              # SYNC lines one of ours up with it
+            assert dw.deck_drag_info() is None and not dw.acceptDrops()
+        assert w.deck_widgets["1"].play_button.isEnabled() and not w.deck_widgets["1"].remote
+        # the mixer: its two decks are channels C and D, with the controls of ours
+        assert list(mixer.remote_channels) == ["P1", "P2"] and w.mixer_widget.remote_keys == ["P1", "P2"]
+        assert w.mixer_widget._order == ["P1", "A", "B", "P2"]
+        assert w.mixer_widget.channel_strips["P1"].isVisible() and not w.mixer_widget.channel_strips["C"].isVisible()
+        assert w.mixer_widget.channel_strips["P1"].badge.letter == "C" and w.mixer_widget.channel_strips["P2"].badge.letter == "D"
+        # a loaded track on a remote deck is refused
+        w._on_load_to_deck(type("T", (), {"id": 1, "rel_path": "a.mp3", "title": "x"})(), "3")
+        assert "partner" in w.statusBar().currentMessage().lower() or "deck C" in w.statusBar().currentMessage()
+        # its state and waveform arrive
+        now = _t.monotonic()
+        d1 = DeckState("1", "A", True, True, "Their Song", "Them", 126.0, "8A", 100.0, position=30.0, duration=200.0,
+                       rate=1.0, grid_bpm=126.0, grid_first=0.2)
+        w._on_partner_event({"type": "state", "decks": [d1], "peer_time": 5.0, "arrived": now})
+        dw3, dw4 = w.deck_widgets["3"], w.deck_widgets["4"]
+        assert dw3._title == "Their Song" and dw3._artist == "Them" and dw3._key == "8A" and dw4._title == ""
+        ov, ov_sec, det, det_sec = _fake_wave(seconds=200.0)
+        w._on_partner_event({"type": "wave", "deck_id": "1", "key": track_key(d1), "overview": ov[:1600],
+                             "overview_sec": 200.0 / 1600, "detail": det[:20000], "detail_sec": 0.01})
+        assert dw3.overview_waveform.peaks is not None and dw3.zoom_waveform.detail is not None
+        assert dw4.overview_waveform.peaks is None                                          # nothing for deck D
+        w._on_partner_event({"type": "wave", "deck_id": "1", "key": "some other track|9", "overview": ov[:1600],
+                             "overview_sec": 0.1, "detail": det[:2000], "detail_sec": 0.01})
+        assert dw3.overview_waveform.peaks is not None and w._remote_decks["3"].wave_key == "some other track|9"
+        w._refresh_deck_ui()
+        w._refresh_motion()
+        assert dw3.bpm_label.text() == "126.00" and dw3.remain_label.text().startswith("−")
+        assert w.partner_strip.isVisible()
+        # the partner changes the track: the old waveform goes, the new text comes
+        d1b = DeckState("1", "A", True, True, "Next", "Them", 124.0, "9A", 100.0, position=0.0, duration=180.0,
+                        grid_bpm=124.0)
+        w._on_partner_event({"type": "state", "decks": [d1b], "peer_time": 6.0, "arrived": now})
+        assert dw3._title == "Next" and dw3.overview_waveform.peaks is None
+        # it ejects the track
+        w._on_partner_event({"type": "state", "decks": [DeckState("1", "A", False)], "peer_time": 7.0, "arrived": now})
+        assert dw3._title == "" and w._remote_decks["3"].snapshot().loaded is False
+        # our decks 3, 4 come back when the partner goes
+        w._on_partner_event({"type": "disconnected", "reason": "bye"})
+        assert not w._partner_decks_on and not w._four() and w._remote_decks == {} and mixer.suspended == frozenset()
+        assert not mixer.remote_channels and not w.mixer_widget.remote_keys
+        assert w.header.deck_segment.current() == "2"
+        assert dw3.play_button.isEnabled() and not dw3.remote and dw3.acceptDrops()
+        assert not w.deck_widgets["3"].isVisible()                                          # the window is at two decks again
+    finally:
+        _close_window(w)
+
+
+def test_the_partners_waveform_is_sent_once_per_track_and_again_after_a_reconnect(qtbot):
     from moum_deck.audio.analysis import BeatGrid
     from moum_deck.ui.main_window import MainWindow
     from moum_deck.video.session import DeckInfo
@@ -705,7 +833,8 @@ def test_main_window_sends_the_overview_once_and_syncs_a_deck_to_the_partner(qtb
         w._on_partner_event({"type": "connected", "peer_id": pr.new_id(), "peer_name": "Bob PC", "role": "initiator"})
         w._loaded_tracks["1"] = (1, "a.mp3")
         w._loaded_info["1"] = DeckInfo("1", "A", True, False, "My Song", "Me", 0.0, "5A", ("local", 1), "x.mp3")
-        w._deck_wave["1"] = [1, 2, 3]
+        ov, ov_sec, det, det_sec = _fake_wave(seconds=30.0)
+        w._deck_wave["1"] = (ov, ov_sec, 30.0, (det, det_sec))
         mixer = w.audio_engine.mixer
         real = mixer.snapshot
         mixer.snapshot = lambda deck_id: type("S", (), {"loaded": deck_id == "1", "playing": True, "effective_bpm": 126.0,
@@ -717,89 +846,64 @@ def test_main_window_sends_the_overview_once_and_syncs_a_deck_to_the_partner(qtb
         try:
             w._publish_partner_state()
             sent = svc.sent[0][0]
+            assert [d.deck_id for d in svc.sent[0]] == ["1", "2"]                          # only our two: 3, 4 are theirs
             assert (sent.position, sent.duration, sent.grid_bpm, sent.grid_first) == (30.0, 200.0, 120.0, 0.25)
             assert abs(sent.rate - 1.05) < 1e-9
-            assert len(svc.waves) == 1 and svc.waves[0][0] == "1" and svc.waves[0][2] == [1, 2, 3]
+            assert len(svc.waves) == 1 and svc.waves[0][0] == "1" and isinstance(svc.waves[0][2], list)
             w._partner_sent -= 1.0
             w._publish_partner_state()
             assert len(svc.waves) == 1                                                    # once per track
             w._on_partner_event({"type": "connected", "peer_id": pr.new_id(), "peer_name": "Bob PC", "role": "initiator"})
             w._publish_partner_state()
             assert len(svc.waves) == 2                                                    # and again after a reconnect
+            w._deck_wave["1"] = (ov, ov_sec, 30.0, None)                                  # no fine data: nothing to send
+            w._partner_wave_sent.clear()
+            w._publish_partner_state()
+            assert len(svc.waves) == 2
         finally:
             mixer.snapshot = real
-        w._on_partner_event({"type": "wave", "deck_id": "1", "key": "k", "peaks": [5, 6]})
-        assert w.partner_strip.waves["1"] == ("k", [5, 6])
-        # SYNC: tempo and place in the beat
-        deck2 = mixer.decks["2"]
-        calls = []
-        deck2.sync_to_bpm = lambda bpm, phase, period: calls.append((bpm, phase, period))
-        old_track = deck2.track
-        deck2.track = type("T", (), {"duration_sec": 100.0})()
-        deck2.beat_grid = BeatGrid(124.0, 0.0, 60 / 124.0)
-        w._sync_to_partner_deck("2", 126.0, 0.25)
-        assert calls == [(126.0, 0.25, 1.0)]
-        deck2.beat_grid = None
-        w._sync_to_partner_deck("2", 126.0, 0.25)
-        assert len(calls) == 1 and "beat grid" in w.statusBar().currentMessage()
-        deck.beat_grid = old_grid
-        deck2.track = old_track
-        deck2.beat_grid = None
+            deck.beat_grid = old_grid
     finally:
-        w._partner = None
-        _close(w)
+        _close_window(w)
 
 
-def test_sync_to_the_partner_is_a_one_off_the_mixers_lock_does_not_undo(qtbot):
+def test_sync_on_the_partners_deck_lines_one_of_ours_up_and_stays(qtbot):
+    import time as _t
     import numpy as np
     from moum_deck.audio.analysis import BeatGrid
     from moum_deck.ui.main_window import MainWindow
     w = MainWindow()
     try:
+        w.show()
+        w._partner = _FakeService()
+        w._on_partner_event({"type": "connected", "peer_id": pr.new_id(), "peer_name": "Bob PC", "role": "initiator"})
         mixer = w.audio_engine.mixer
         sr = mixer.samplerate
         d1, d2 = mixer.decks["1"], mixer.decks["2"]
         for d, bpm in ((d1, 128.0), (d2, 124.0)):
-            d.track = _silent_track(sr, 60)
+            d.track = type("T", (), {"samples": np.zeros((sr * 60, 2), dtype=np.float32), "duration_sec": 60.0,
+                                     "samplerate": sr})()
             d.beat_grid = BeatGrid(bpm, 0.0, 60.0 / bpm)
         d1.playing = True
-        w._sync_to_partner_deck("2", 130.0, 0.0)
+        theirs = DeckState("1", "A", True, True, "T", "A", 130.0, "", 100.0, position=10.0, duration=200.0, rate=1.0,
+                           grid_bpm=130.0, grid_first=0.0)
+        w._on_partner_event({"type": "state", "decks": [theirs], "peer_time": 1.0, "arrived": _t.monotonic()})
+        asked = []
+        w._partner_sync_menu = lambda deck_id: asked.append(deck_id)
+        w.deck_widgets["3"].sync_clicked.emit()
+        assert asked == ["3"]
+        w._sync_to_partner_deck("2", w._remote_decks["3"])
         assert not d2.synced and d2.sync_master is None
         want = d2.effective_bpm
         assert abs(want - 130.0) < 0.5
         for _ in range(20):                                                                   # many audio blocks later ...
             mixer._sync_lock()
         assert abs(d2.effective_bpm - want) < 1e-6                                           # ... still the partner's tempo
+        d2.beat_grid = None
+        w._sync_to_partner_deck("2", w._remote_decks["3"])
+        assert "beat grid" in w.statusBar().currentMessage()
     finally:
-        _close(w)
-
-
-def _silent_track(sr, seconds):
-    import numpy as np
-    return type("T", (), {"samples": np.zeros((sr * seconds, 2), dtype=np.float32), "duration_sec": float(seconds),
-                          "samplerate": sr})()
-
-
-def test_partner_input_that_would_break_the_band_is_refused(qtbot):
-    import time as _t
-
-    from moum_deck.ui import partner_strip as ps
-    strip = ps.PartnerStrip()
-    qtbot.addWidget(strip)
-    strip.resize(1200, ps.STRIP_H)
-    strip.show()
-    strip.set_link("Bob PC", 10.0)
-    for deck_id in ("5", "99", "x", "1" * 50):
-        strip.set_wave(deck_id, "k", [1, 2, 3])
-    for n in range(500):
-        strip.set_wave("1", f"key{n}", [1])
-    assert set(strip.waves) <= {"1", "2", "3", "4"} and len(strip.waves) == 1
-    d = DeckState("1", "A", True, True, "T", "A", 120.0, "", 0.0, position=5.0, duration=200.0, grid_bpm=120.0,
-                  grid_first=1e9)                                                             # an extreme first beat
-    strip.set_decks([d], peer_time=1.0, arrived=_t.monotonic())
-    t0 = _t.perf_counter()
-    strip.grab()
-    assert _t.perf_counter() - t0 < 0.5
+        _close_window(w)
 
 
 def test_a_bad_clock_value_from_the_partner_is_dropped_not_passed_on(pair):

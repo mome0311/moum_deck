@@ -256,6 +256,7 @@ class DeckWidget(QWidget):
         self._ctrl_text = ""
         self._warning = False
         self.variant = ""
+        self.remote = False
         self.setAcceptDrops(True)
         self.setAttribute(Qt.WA_OpaquePaintEvent, False)
 
@@ -388,6 +389,19 @@ class DeckWidget(QWidget):
                 self.beatjump_back_button, self.beatjump_fwd_button, self.beatjump_label, self.jog_wheel,
                 self.cue_button, self.play_button, self.mode_segment, *self.pad_buttons, self.tempo_slider,
                 self.tempo_caption, self.grid_bar]
+
+    def set_remote(self, on: bool):
+        """A deck of the partner PC (shown while it is connected): every control is off - it is played on the
+        partner's PC - except SYNC, which lines one of our decks up with it. Drops and drags are off too."""
+        self.remote = on
+        self.setAcceptDrops(not on)
+        keep = (self.badge, self.heading, self.ctrl_line_label, self.key_tag, self.bpm_label, self.tempo_line_label,
+                self.sync_tag, self.remain_label, self.elapsed_label)
+        for w in self._all_children():
+            if w not in keep:
+                w.setEnabled(not on)
+        self.sync_toggle.setEnabled(True)
+        self.sync_toggle.setToolTip(tr("Line one of your decks up with this deck") if on else "")
 
     def set_variant(self, variant: str):
         if variant == self.variant:
@@ -974,7 +988,7 @@ class DeckWidget(QWidget):
 
     def deck_drag_info(self):
         """(deck id, letter, title, accent) for a drag of the loaded track, or None."""
-        if not self.drag_deck_id or not self._title:
+        if not self.drag_deck_id or not self._title or self.remote:
             return None
         return self.drag_deck_id, self.deck_letter, self._title, self.accent_color
 

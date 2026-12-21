@@ -207,6 +207,7 @@ class Mixer:
         # its own ("P1".."P4"; "P0" for an older partner's master), added by add_remote_channel() when its
         # first packet arrives. `remote` is anything with jitter_for(channel) -> a buffer with is_live()/read(n).
         self.remote = None
+        self.suspended: frozenset[str] = frozenset()          # our decks the partner's decks stand in for (3, 4): silent
         self.remote_channels: dict[str, ChannelStrip] = {}    # replaced as a whole, never changed (the audio thread reads it)
         self.deck_blocks: dict[int, np.ndarray] = {}          # the latest block of each of our decks (pre-fader), by number
         self.deck_live: dict[int, bool] = {}
@@ -372,7 +373,12 @@ class Mixer:
         channels = self.channels
         deck_blocks: dict[str, np.ndarray] = {}
         live: dict[str, bool] = {}
+        suspended = self.suspended
         for deck_id, ch in channels.items():
+            if deck_id in suspended:                 # hidden behind the partner's deck: not heard, not advancing
+                deck_blocks[deck_id] = np.zeros((num_frames, 2), dtype=np.float32)
+                live[deck_id] = False
+                continue
             deck_blocks[deck_id] = ch.deck.render(num_frames)
             live[deck_id] = not ch.deck.last_silent
         remote_channels = self.remote_channels           # the partner's decks: channels like ours

@@ -379,14 +379,20 @@ class MixerWidget(QWidget):
         self.remote_keys: list[str] = []         # the partner's channels shown after ours ("P1".."P4")
         self.set_channel_order([l for l in deck_letters if l in ("A", "B")] or deck_letters)
 
-    # width one partner strip takes (the mixer tile grows by this much per strip)
+    # width one extra partner strip takes (the partner's decks take the places of C and D and need none)
     REMOTE_STRIP_W = 76
 
+    def _remote_placed(self) -> dict[str, str]:
+        """The partner's strips that stand in for C and D, by the local letter they replace."""
+        return {local: key for local, key in (("C", "P1"), ("D", "P2")) if key in self.remote_keys}
+
     def remote_extra_width(self) -> int:
-        return self.REMOTE_STRIP_W * len(self.remote_keys)
+        placed = set(self._remote_placed().values())
+        return self.REMOTE_STRIP_W * len([k for k in self.remote_keys if k not in placed])
 
     def set_remote_strips(self, channels: dict[str, tuple[str, str]], accent: str | None = None):
-        """The partner's channels to show, {key: (badge text, tooltip)}; they sit to the right of our decks."""
+        """The partner's channels to show, {key: (badge text, tooltip)}: P1 and P2 replace our C and D, any other
+        (an older partner's master, "P0") sits to the right of the decks."""
         for key, (text, hint) in channels.items():
             strip = self.channel_strips.get(key)
             if strip is None:
@@ -401,10 +407,13 @@ class MixerWidget(QWidget):
         self.set_channel_order(self._local_order, self._master_width)
 
     def set_channel_order(self, letters: list[str], master_width: int | None = None):
-        """Which strips are shown, left to right (4 decks: C, A, B, D, then the partner's channels), plus
-        the master column width (README: 1a-2 150px, 1a-4 130px, 1b-2 130px, 1b-4 110px)."""
+        """Which strips are shown, left to right (4 decks: C, A, B, D - the partner's decks stand in for C and D
+        while it is connected), plus the master column width (README: 1a-2 150px, 1a-4 130px, 1b-2 130px,
+        1b-4 110px)."""
         self._local_order, self._master_width = list(letters), master_width
-        letters = list(letters) + self.remote_keys
+        placed = self._remote_placed()
+        letters = [placed.get(l, l) for l in letters]
+        letters += [k for k in self.remote_keys if k not in letters]
         while self._grid.count():
             self._grid.takeAt(0)
         for strip in self.channel_strips.values():

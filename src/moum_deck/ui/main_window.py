@@ -38,7 +38,9 @@ from ..library.usb import RemovableVolume, UsbWatcher
 from ..partner import protocol as partner_protocol
 from ..partner.audio import PartnerAudio
 from ..partner.service import PartnerService
-from ..partner.state import DeckState as PartnerDeckState, signature as partner_signature, track_key as partner_track_key, wave_summary as partner_wave_summary
+from ..partner.state import (DeckState as PartnerDeckState, PeerClock, pack_wave as partner_pack_wave,
+                             signature as partner_signature, track_key as partner_track_key)
+from ..partner.view import LOCAL_FOR_PARTNER, RemoteDeckView
 from ..video import encoder as video_encoder
 from ..video.session import DeckInfo
 from . import i18n, theme
@@ -255,7 +257,10 @@ class MainWindow(QMainWindow):
         self._partner_name_now = ""
         self._partner_sig = None
         self._partner_sent = 0.0
-        self._deck_wave: dict[str, list[int]] = {}       # deck id -> the loaded track's overview, for the partner
+        self._deck_wave: dict[str, tuple] = {}           # deck id -> (overview, its s/col, duration, detail) of the loaded track
+        self._partner_decks_on = False                   # a partner is connected: its decks 1, 2 are our decks 3, 4
+        self._remote_decks: dict[str, RemoteDeckView] = {}   # our deck id (3, 4) -> the partner deck shown there
+        self._peer_clock = PeerClock()
         self._partner_wave_sent: dict[str, str] = {}     # deck id -> track key already sent to the partner
         self._finishing_videos: list[MixVideoRecorder] = []
         self._saved_dialogs: list = []          # the "recording saved" notes that are open
@@ -358,7 +363,6 @@ class MainWindow(QMainWindow):
         self.clock_label = self.header.clock_label
         page_layout.addWidget(self.header)
         self.partner_strip = PartnerStrip()
-        self.partner_strip.sync_requested.connect(self._sync_to_partner_deck)
         page_layout.addWidget(self.partner_strip)       # the partner's decks, only while connected
         self._content_host = QVBoxLayout()
         self._content_host.setContentsMargins(0, 0, 0, 0)
@@ -482,8 +486,18 @@ class MainWindow(QMainWindow):
         self._apply_layout()
         self._apply_waveform_zoom()
 
+    def _four(self) -> bool:
+        """Four decks on screen: as set, and always while a partner is connected (its two are decks 3 and 4)."""
+        return self.settings.deck_count == 4 or self._partner_decks_on
+
+    def _local_deck_ids(self) -> list[str]:
+        """Our own decks that are in use (the partner's stand in for 3 and 4 while it is connected)."""
+        if self._partner_decks_on:
+            return ["1", "2"]
+        return DECK_IDS if self.settings.deck_count == 4 else ["1", "2"]
+
     def _lane_badge_size(self, strip_height: int) -> int:
-        lanes = 4 if self.settings.deck_count == 4 else 2
+        lanes = 4 if self._four() else 2
         full = 28 if lanes == 4 else 36
         m = self._strip_layout.contentsMargins()
         gap = self._strip_layout.spacing()
@@ -504,7 +518,7 @@ class MainWindow(QMainWindow):
     def _apply_layout(self):
         """(Re)arrange the shared parts for the current layout (columns/rows) and deck
         count (2/4). Parts are reparented, never recreated, so state and wiring survive."""
-        four = self.settings.deck_count == 4
+        four = self._four()
         rows = self.settings.ui_layout == "rows"
         visible = DECK_IDS if four else ["1", "2"]
         variant = ("row_compact" if four else "row") if rows else ("column_compact" if four else "column")
@@ -512,13 +526,15 @@ class MainWindow(QMainWindow):
             w.setParent(self._stash)
         for deck_id, dw in self.deck_widgets.items():
             dw.set_variant(variant)
+            dw.set_remote(deck_id in self._remote_decks)
         for deck_id in DECK_IDS:
             on = deck_id in visible
             self.zoom_row_widgets[deck_id].setVisible(on)
             self._lane_badges[deck_id].set_size(self._lane_badge_size(self.wave_strip.height() or 999))
-        self.library_widget.visible_deck_ids = visible
+        own = [d for d in visible if d not in self._remote_decks]     # a track cannot be loaded onto the partner's deck
+        self.library_widget.visible_deck_ids = own
 
-        order = ["C", "A", "B", "D"] if four else ["A", "B"]
+        order = ["C", "A", "B", "D"] if four else ["A", "B"]          # the mixer widget puts the partner's in C and D
         master_width = {(False, False): 150, (False, True): 130, (True, False): 130, (True, True): 110}[(rows, four)]
         self.mixer_widget.set_channel_order(order, master_width)
         self.mixer_widget.set_deck_letters("A · C" if four else "A", "B · D" if four else "B")
@@ -600,15 +616,15 @@ class MainWindow(QMainWindow):
         self._content_host.addWidget(content)
         content.show()   # added after the window was shown -> not shown automatically
         self._content = content
-        self.deck_strip.set_visible_decks(visible)
+        self.deck_strip.set_visible_decks(own)
         self._apply_library_view()
         # below its natural size: fits shorter screens (it trims its meters / margins to fit)
         self.mixer_widget.setMinimumHeight(276 if not rows and not four else 340)
-        self.header.set_mode(self.settings.deck_count, self.settings.ui_layout)
+        self.header.set_mode(4 if four else 2, self.settings.ui_layout)
         self._short_screen = None
         self._apply_short_screen()
         for key, action in getattr(self, "deck_layout_actions", {}).items():
-            action.setChecked(key == str(self.settings.deck_count))
+            action.setChecked(key == str(4 if four else 2))
 
     # below this window height (1366x768 and other laptop screens) the gaps, the header and
     # the strip margins tighten so the library keeps more rows
@@ -639,7 +655,7 @@ class MainWindow(QMainWindow):
         self._strip_layout.setContentsMargins(20, v, 20, v)
         # thinner margins give the lanes the height back: a short strip's lanes are still
         # taller than the full-size strip's were
-        four = self.settings.deck_count == 4
+        four = self._four()
         self.wave_strip.setMinimumHeight((80 if four else 60) if short else (100 if four else 80))
         self._strip_layout.setSpacing(4 if short else self._strip_spacing)
         self._fit_lane_badges(self.wave_strip.height() or 999)
@@ -668,11 +684,11 @@ class MainWindow(QMainWindow):
 
     def _set_deck_count(self, count: int):
         if count not in (2, 4) or count == self.settings.deck_count:
-            self.header.set_mode(self.settings.deck_count, self.settings.ui_layout)
+            self.header.set_mode(4 if self._four() else 2, self.settings.ui_layout)
             return
         self.settings.deck_count = count
         self.settings.save()
-        self._apply_layout()
+        self._apply_layout()           # (while a partner is connected the window stays at four decks)
 
     def _set_ui_layout(self, layout: str):
         if layout not in ("columns", "rows") or layout == self.settings.ui_layout:
@@ -683,7 +699,7 @@ class MainWindow(QMainWindow):
 
     # ---- library size / library view (DEC-82) -------------------------------------------------
     def _library_height_key(self) -> str:
-        return f"{self.settings.ui_layout}{self.settings.deck_count}"
+        return f"{self.settings.ui_layout}{4 if self._four() else 2}"
 
     def _save_settings_safely(self):
         """settings.json can be locked for a moment (antivirus, sync client): never raise into a Qt slot."""
@@ -803,11 +819,11 @@ class MainWindow(QMainWindow):
         menu_bar.clear()
         self._build_menu_bar()
         for key, action in self.deck_layout_actions.items():
-            action.setChecked(key == str(self.settings.deck_count))
+            action.setChecked(key == str(4 if self._four() else 2))
         i18n.retranslate_widgets(old_language)
         for dw in self.deck_widgets.values():
             dw.retranslate()
-        self.header.set_mode(self.settings.deck_count, self.settings.ui_layout)
+        self.header.set_mode(4 if self._four() else 2, self.settings.ui_layout)
         self.library_widget.retranslate()
         self._update_controller_indicators()
         self._show_master_info()
@@ -1416,7 +1432,7 @@ class MainWindow(QMainWindow):
         self._partner_audio.mode = "off"
         self._partner_name_now = ""
         self.partner_strip.set_link(None)
-        self._sync_remote_channels()
+        self._leave_partner_decks()
         self.header.set_partner("off")
 
     def _open_partner_dialog(self):
@@ -1462,31 +1478,32 @@ class MainWindow(QMainWindow):
 
     # ---- the partner's decks as mixer channels (while its audio comes in) ---------------------------------
     def _sync_remote_channels(self):
-        """One strip per channel the partner sends (its decks; an older partner's master), shown to the right
-        of ours while receiving. A channel appears with its first packet and stays until receiving stops, so
-        the mixer does not jump around during a set."""
+        """The partner's decks 1, 2 are channels C and D of our mixer from the moment it connects (silent until its
+        audio comes in); an older partner's master, when it arrives, is one more strip, "P", at the right."""
         audio = self._partner_audio
         mixer = self.audio_engine.mixer
-        chans = audio.channels() if audio.active else []
-        keys = [remote_id(c) for c in chans]
+        want = [1, 2] if self._partner_decks_on else []
+        if self._partner_decks_on and audio.active and 0 in audio.channels():
+            want.append(0)
         # the partner's sound reaches us late (network one way + the jitter buffer): SYNC lines up with what is heard
         rtt = self.partner_strip.rtt_ms or 0.0
-        self.partner_strip.audio_delay = 0.05 + rtt / 2000.0 if chans else 0.0
+        self.partner_strip.audio_delay = 0.05 + rtt / 2000.0 if audio.active and self._partner_decks_on else 0.0
+        keys = [remote_id(c) for c in want]
         if keys == self.mixer_widget.remote_keys:
             return
-        if not chans:
+        if not want:
             mixer.clear_remote_channels()
-        for c in chans:
+        for c in want:
             mixer.add_remote_channel(c)
         name = self._partner_name_now or tr("Partner")
         info = {}
-        for c in chans:
+        for c in want:
             rid = remote_id(c)
             if c == 0:
                 info[rid] = ("P", tr("{name}: master", name=name))
             else:
-                info[rid] = ("P" + theme.DECK_LETTERS[str(c)], tr("{name}: deck {letter}", name=name,
-                                                                  letter=theme.DECK_LETTERS[str(c)]))
+                letter = theme.DECK_LETTERS[str(c + 2)]
+                info[rid] = (letter, tr("{name}: deck {letter}", name=name, letter=letter))
         self.mixer_widget.set_remote_strips(info)
         for rid in keys:
             self._wire_remote_strip(rid)
@@ -1569,7 +1586,7 @@ class MainWindow(QMainWindow):
 
     def _partner_local_decks(self) -> list:
         decks = []
-        for deck_id in (DECK_IDS if self.settings.deck_count == 4 else ["1", "2"]):
+        for deck_id in self._local_deck_ids():
             snap = self.audio_engine.mixer.snapshot(deck_id)
             info = self._loaded_info.get(deck_id)
             channel = self.audio_engine.mixer.channels[deck_id]
@@ -1587,15 +1604,156 @@ class MainWindow(QMainWindow):
                 grid_bpm=float(grid.bpm) if grid else 0.0, grid_first=float(grid.first_beat_sec) if grid else 0.0))
         return decks
 
-    def _sync_to_partner_deck(self, local_deck_id: str, bpm: float, phase: float):
+    # ---- the partner's decks, shown as our decks 3 and 4 ----------------------------------------------------
+    PARTNER_ACCENT = theme.S2
+
+    def _enter_partner_decks(self):
+        """A partner connected: its decks 1, 2 take the place of our 3, 4 (read-only, with its audio as channels C and D);
+        ours are hidden, and silent, until it goes."""
+        if self._partner_decks_on:
+            return
+        mixer = self.audio_engine.mixer
+        self._partner_decks_on = True
+        self._remote_decks = {local: RemoteDeckView(local) for local in LOCAL_FOR_PARTNER.values()}
+        mixer.suspended = frozenset(self._remote_decks)
+        for local in self._remote_decks:
+            self._jog_scratching.discard(local)
+        self._sync_remote_channels()
+        for local, view in self._remote_decks.items():
+            self.deck_widgets[local].set_accent_color(self.PARTNER_ACCENT)
+            self._show_remote_track(local, view)
+        self._apply_layout()
+
+    def _leave_partner_decks(self):
+        """The partner went: our decks 3, 4 come back as they were."""
+        if not self._partner_decks_on:
+            self._sync_remote_channels()
+            return
+        mixer = self.audio_engine.mixer
+        gone = list(self._remote_decks)
+        self._partner_decks_on = False
+        self._remote_decks = {}
+        mixer.suspended = frozenset()
+        self._sync_remote_channels()
+        for local in gone:
+            dw = self.deck_widgets[local]
+            dw.set_accent_color(self._accent_for_deck(local))
+            info = self._loaded_info.get(local)
+            snap = mixer.snapshot(local)
+            if info is not None and local in self._loaded_tracks and snap.loaded:
+                dw.set_track_info(info.title, info.artist, info.key, None, art_path=info.art_path)
+            else:
+                dw.set_track_info("", "")
+            views = [dw.overview_waveform, dw.zoom_waveform, self.zoom_waveforms[local]]
+            data = self._deck_wave.get(local)
+            for view in views:
+                if data is not None and snap.loaded:
+                    peaks, bucket_seconds, duration, detail = data
+                    view.set_waveform(peaks, bucket_seconds, duration)
+                    if detail is not None and view.zoomed:
+                        view.set_waveform_detail(*detail)
+                else:
+                    view.clear()
+        self._apply_layout()
+
+    def _on_partner_decks(self, decks, peer_time, arrived):
+        """The partner's `state`: its decks 1, 2 are what decks 3, 4 show."""
+        now = time.monotonic()
+        if peer_time is not None and arrived is not None:
+            self._peer_clock.note(peer_time, arrived, self.partner_strip.rtt_ms)
+            sent_at = self._peer_clock.to_local(peer_time)
+        else:
+            sent_at = now
+        self.partner_strip.set_decks(decks)
+        by_id = {d.deck_id: d for d in decks}
+        for partner_id, local in LOCAL_FOR_PARTNER.items():
+            view = self._remote_decks.get(local)
+            if view is None:
+                continue
+            view.update(by_id.get(partner_id) or PartnerDeckState(partner_id), sent_at)
+            if view.key != view.shown_key:
+                self._show_remote_track(local, view)
+
+    def _show_remote_track(self, local: str, view: RemoteDeckView):
+        """The title, artist and key of the partner's track on its deck widget, and its waveform if it is here."""
+        dw = self.deck_widgets[local]
+        d = view.state
+        view.shown_key = view.key
+        if view.loaded:
+            dw.set_track_info(d.title, d.artist, d.key, None)
+        else:
+            dw.set_track_info("", "")
+        for wave in (dw.overview_waveform, dw.zoom_waveform, self.zoom_waveforms[local]):
+            wave.clear()
+        if view.wave is not None and view.wave_key == view.key:
+            self._apply_remote_wave(view)
+
+    def _apply_remote_wave(self, view: RemoteDeckView):
+        dw = self.deck_widgets[view.local_id]
+        overview, overview_sec, detail, detail_sec = view.wave
+        duration = view.state.duration
+        if duration <= 0:
+            return
+        for wave in (dw.overview_waveform, dw.zoom_waveform, self.zoom_waveforms[view.local_id]):
+            wave.set_waveform(overview, overview_sec, duration)
+            if wave.zoomed:
+                wave.set_waveform_detail(detail, detail_sec)
+
+    def _refresh_remote_deck_motion(self, deck_id: str, dw, n: int, stagger: bool, rows: bool):
+        """~60 fps: the partner's deck moves on our clock (its position is extrapolated from its last message)."""
+        view = self._remote_decks[deck_id]
+        snap = view.snapshot()
+        pos = snap.position_sec
+        if not stagger or (self._motion_frame + n) % 2 == 0:
+            dw.refresh_motion(snap, pos)
+        beat_times, bar_offset = view.beats()
+        dw.overview_waveform.set_playback_state(pos, beat_times, [], None, bar_offset)
+        zoom = dw.zoom_waveform if rows else self.zoom_waveforms[deck_id]
+        zoom.set_playback_state(pos, beat_times, [], None, bar_offset)
+
+    def _refresh_remote_deck_ui(self, deck_id: str):
+        """~10 Hz: the texts of the partner's deck."""
+        view = self._remote_decks[deck_id]
+        snap = view.snapshot()
+        dw = self.deck_widgets[deck_id]
+        dw.refresh(snap, motion=False)
+        status = tr("PLAYING") if snap.playing else tr("CUED")
+        dw.set_controller_line(f"{self._partner_name_now or tr('Partner')} · {status}", False)
+        self._lane_bpm[deck_id].setText(f"{snap.effective_bpm:.2f}" if snap.effective_bpm else "--")
+
+    def _partner_sync_menu(self, deck_id: str):
+        """SYNC on the partner's deck: choose which of our decks to line up with it (once)."""
+        from PySide6.QtGui import QCursor
+        from PySide6.QtWidgets import QMenu
+
+        view = self._remote_decks.get(deck_id)
+        if view is None:
+            return
+        letter = theme.DECK_LETTERS[deck_id]
+        menu = QMenu(self)
+        title = menu.addAction(tr("Sync a deck of mine to deck {letter}", letter=letter))
+        title.setEnabled(False)
+        menu.addSeparator()
+        if view.sync_target() is None:
+            menu.addAction(tr("The partner's deck has no beat grid")).setEnabled(False)
+        mixer = self.audio_engine.mixer
+        for own in ("1", "2"):
+            snap = mixer.snapshot(own)
+            act = menu.addAction(tr("Deck {letter}", letter=theme.DECK_LETTERS[own]))
+            act.setEnabled(bool(snap.loaded and mixer.decks[own].beat_grid) and view.sync_target() is not None)
+            act.triggered.connect(lambda _c=False, o=own, v=view: self._sync_to_partner_deck(o, v))
+        menu.exec(QCursor.pos())
+
+    def _sync_to_partner_deck(self, local_deck_id: str, view: RemoteDeckView):
         """SYNC one of our decks to a partner deck: its tempo, and its place in the beat (once: the two
         PCs have no phase lock, press again if it drifts)."""
+        target = view.sync_target(delay=self.partner_strip.audio_delay)   # taken when chosen
         deck = self.audio_engine.mixer.decks[local_deck_id]
-        if deck.track is None or deck.beat_grid is None:
+        if target is None or deck.track is None or deck.beat_grid is None:
             self.notify(tr("Deck {letter} has no beat grid to sync with", letter=theme.DECK_LETTERS[local_deck_id]),
                         "warn")
             return
-        deck.sync_to_bpm(bpm, phase, 1.0)
+        deck.sync_to_bpm(target[0], target[1], 1.0)         # (the place in the beat is a fraction of a beat of length 1)
         deck.synced = False                  # one-off: the mixer's SYNC lock would pull it back to OUR master's tempo
         deck.sync_master = None
         self.notify(tr("Deck {letter} synced to the partner's deck", letter=theme.DECK_LETTERS[local_deck_id]), "done")
@@ -1616,13 +1774,16 @@ class MainWindow(QMainWindow):
         if sig != self._partner_sig or now - self._partner_sent >= 0.5:
             self._partner_sig, self._partner_sent = sig, now
             service.send_state(decks)
-        for d in decks:           # a track's overview goes once, when it is loaded (and again after a reconnect)
+        for d in decks:           # a track's waveform goes once, when it is loaded (and again after a reconnect)
             key = partner_track_key(d) if d.loaded else ""
             if not key:
                 self._partner_wave_sent.pop(d.deck_id, None)
             elif self._partner_wave_sent.get(d.deck_id) != key and self._deck_wave.get(d.deck_id):
+                peaks, bucket_seconds, _duration, detail = self._deck_wave[d.deck_id]
+                if detail is None:
+                    continue
                 self._partner_wave_sent[d.deck_id] = key
-                service.send_wave(d.deck_id, key, self._deck_wave[d.deck_id])
+                service.send_wave(d.deck_id, key, partner_pack_wave(peaks, bucket_seconds, detail[0], detail[1]))
 
     def _on_partner_event(self, ev: dict):
         kind = ev.get("type")
@@ -1656,7 +1817,9 @@ class MainWindow(QMainWindow):
             self._partner_name_now = ev["peer_name"]
             self._partner_sig = None
             self._partner_wave_sent.clear()
+            self._peer_clock.reset()
             self.partner_strip.set_link(ev["peer_name"])
+            self._enter_partner_decks()
             self.header.set_partner("connected", tr("Partner PC: connected to {name}", name=ev["peer_name"]))
             if dlg is not None:
                 dlg.set_connected(ev["peer_name"])
@@ -1664,7 +1827,7 @@ class MainWindow(QMainWindow):
         elif kind == "disconnected":
             self._partner_name_now = ""
             self.partner_strip.set_link(None)
-            self._sync_remote_channels()
+            self._leave_partner_decks()
             self.header.set_partner("searching" if self._partner else "off",
                                     tr("Partner PC: looking for another moum deck"))
             if dlg is not None:
@@ -1675,10 +1838,15 @@ class MainWindow(QMainWindow):
             if dlg is not None:
                 dlg.set_audio_mode(ev["mode"])
         elif kind == "state":
-            self.partner_strip.set_decks(ev["decks"], ev.get("peer_time"), ev.get("arrived"))
+            self._on_partner_decks(ev["decks"], ev.get("peer_time"), ev.get("arrived"))
         elif kind == "wave":
-            self.partner_strip.set_wave(ev["deck_id"], ev["key"], ev["peaks"])
+            local = LOCAL_FOR_PARTNER.get(ev["deck_id"])
+            view = self._remote_decks.get(local or "")
+            if view is not None and view.set_wave(ev["key"], (ev["overview"], ev["overview_sec"], ev["detail"],
+                                                              ev["detail_sec"])):
+                self._apply_remote_wave(view)
         elif kind == "rtt":
+            self._peer_clock.rtt_sec = max(0.0, ev["rtt_ms"]) / 1000.0
             self.partner_strip.set_link(self._partner_name_now, ev["rtt_ms"])
         elif kind == "error":
             self.notify(tr("Partner PC: {msg}", msg=ev["message"]), "error")
@@ -1758,7 +1926,7 @@ class MainWindow(QMainWindow):
 
     def _mix_video_decks(self) -> list[DeckInfo]:
         decks = []
-        for deck_id in (DECK_IDS if self.settings.deck_count == 4 else ["1", "2"]):
+        for deck_id in self._local_deck_ids():
             info = self._loaded_info.get(deck_id)
             snap = self.audio_engine.mixer.snapshot(deck_id)
             if info is None or deck_id not in self._loaded_tracks or not snap.loaded:
@@ -2037,6 +2205,9 @@ class MainWindow(QMainWindow):
         self._cue_bus(slot_key).mix = value
 
     def _sync_deck(self, deck_id: str):
+        if deck_id in self._remote_decks:
+            self._partner_sync_menu(deck_id)          # the partner's deck: choose which of ours lines up with it
+            return
         self.audio_engine.mixer.toggle_sync(deck_id)
 
     # ---- hot cue editing with the mouse / on-screen buttons ------------------------------
@@ -3204,6 +3375,10 @@ class MainWindow(QMainWindow):
                                      self._target_playlist_id() if playlist_id is None else playlist_id)
 
     def _on_load_to_deck(self, track: Track, deck_id: str):
+        if deck_id in self._remote_decks:
+            self.notify(tr("Deck {letter} is the partner's while it is connected", letter=theme.DECK_LETTERS[deck_id]),
+                        "warn")
+            return
         resolved = self._resolve_track(track)
         if resolved is None:
             # not in the visible list any more (search / playlist changed): look it up
@@ -3362,8 +3537,10 @@ class MainWindow(QMainWindow):
         source_label = "USB" if resolved.store_key != "local" else "PC"
         self.library_widget.show_selected_track(track, source_label, str(resolved.abs_path))
         dw = self.deck_widgets[deck_id]
-        dw.set_track_info(track.title or Path(track.rel_path).stem, track.artist, track.musical_key,
-                          art_color_for(track), art_path=str(resolved.abs_path))
+        shown_here = deck_id not in self._remote_decks        # (a partner connected while this was loading)
+        if shown_here:
+            dw.set_track_info(track.title or Path(track.rel_path).stem, track.artist, track.musical_key,
+                              art_color_for(track), art_path=str(resolved.abs_path))
         if loop is not None and beat_grid is not None and beat_grid.beat_period_sec:
             dw.set_loop_info(round((loop.end_sec - loop.start_sec) / beat_grid.beat_period_sec, 2), False)
         self._loaded_tracks[deck_id] = (track.id, track.rel_path)
@@ -3379,14 +3556,14 @@ class MainWindow(QMainWindow):
             peaks = np.frombuffer(peaks_bytes, dtype=np.uint8).reshape(-1, 4)
             bucket_seconds = bucket_size / samplerate
             duration = track.duration_sec or loaded.duration_sec
-            self._deck_wave[deck_id] = partner_wave_summary(peaks[:, 0].tolist())
-            for view in wave_views:
+            self._deck_wave[deck_id] = (peaks, bucket_seconds, duration, detail)
+            for view in wave_views if shown_here else ():
                 view.set_waveform(peaks, bucket_seconds, duration)
                 if detail is not None and view.zoomed:
                     view.set_waveform_detail(*detail)
         else:
             self._deck_wave.pop(deck_id, None)
-            for view in wave_views:
+            for view in wave_views if shown_here else ():
                 view.clear()
 
     def _notify_load_error(self, deck_id: str, message: str, token: int = 0):
@@ -3456,7 +3633,7 @@ class MainWindow(QMainWindow):
             return
         if self.stack.currentWidget() is not self.main_page:
             return
-        visible = DECK_IDS if self.settings.deck_count == 4 else ["1", "2"]
+        visible = DECK_IDS if self._four() else ["1", "2"]
         rows = self.settings.ui_layout == "rows"
         # 4 decks: the platters turn at 30 fps, alternating decks (a 3 deg/frame spin is
         # smooth either way and it halves the jog repaints); a platter being scratched,
@@ -3464,6 +3641,9 @@ class MainWindow(QMainWindow):
         stagger = len(visible) > 2
         for n, deck_id in enumerate(visible):
             dw = self.deck_widgets[deck_id]
+            if deck_id in self._remote_decks:
+                self._refresh_remote_deck_motion(deck_id, dw, n, stagger, rows)
+                continue
             deck = self.audio_engine.mixer.decks[deck_id]
             snap = self.audio_engine.mixer.snapshot(deck_id)
             pos = self._display_position(deck_id, snap, deck.scratching)
@@ -3498,7 +3678,7 @@ class MainWindow(QMainWindow):
                 strip.set_meter_db(ch.deck.meter.rms_db)
 
         self._motion_frame += 1
-        if self._motion_frame % 15 == 0 and (self._partner_audio.active or self.mixer_widget.remote_keys):
+        if self._motion_frame % 15 == 0 and self._partner_decks_on:
             self._sync_remote_channels()
         if self._motion_frame % 2 == 0:
             self._sync_mixer_from_engine(visible)
@@ -3557,9 +3737,12 @@ class MainWindow(QMainWindow):
         if self.stack.currentWidget() is not self.main_page:
             self._refresh_recording_status()
             return
-        visible = DECK_IDS if self.settings.deck_count == 4 else ["1", "2"]
+        visible = DECK_IDS if self._four() else ["1", "2"]
         loaded_map = {}
         for deck_id in visible:
+            if deck_id in self._remote_decks:
+                self._refresh_remote_deck_ui(deck_id)
+                continue
             dw = self.deck_widgets[deck_id]
             deck = self.audio_engine.mixer.decks[deck_id]
             snap = self.audio_engine.mixer.snapshot(deck_id)

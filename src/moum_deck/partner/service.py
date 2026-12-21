@@ -22,7 +22,7 @@ import time
 from typing import Callable
 
 from . import protocol as pr
-from .state import DeckState, clean_decks, clean_wave
+from .state import DeckState, WaveAssembler, clean_decks
 
 logger = logging.getLogger(__name__)
 
@@ -533,6 +533,7 @@ class PartnerService:
             self._audio.mode = "off"                       # audio never starts by itself
         self._emit("connected", peer_id=link.peer_id, peer_name=link.peer_name, role=link.role)
         last_ping = 0.0
+        waves = WaveAssembler()
         try:
             while not link.closed.is_set() and not self._stop.is_set():
                 now = time.monotonic()
@@ -561,9 +562,10 @@ class PartnerService:
                     self._emit("state", decks=clean_decks(data.get("decks")), peer_time=peer_t,
                                arrived=time.monotonic())
                 elif kind == "wave":
-                    wave = clean_wave(data)
+                    wave = waves.add(data)
                     if wave is not None:
-                        self._emit("wave", deck_id=wave[0], key=wave[1], peaks=wave[2])
+                        self._emit("wave", deck_id=wave[0], key=wave[1], overview=wave[2], overview_sec=wave[3],
+                                   detail=wave[4], detail_sec=wave[5])
                 elif kind == "audio_listen":
                     self._on_audio_listen(link, data)
                 elif kind == "audio_stop":
@@ -584,6 +586,7 @@ class PartnerService:
             if self._audio is not None:
                 self._audio.mode = "off"
                 self._audio.deck_mode = False
+                self._audio.want_channels = None
                 self._audio.stop_all()
                 self._peer_listen = None
                 self._emit("audio_mode", mode="off")
@@ -620,6 +623,9 @@ class PartnerService:
             self._peer_listen = (link.peer_ip, port)
             if self._audio is not None:
                 self._audio.deck_mode = data.get("decks") is True       # an older partner does not say: it gets the master
+                want = data.get("want")                                 # which of our decks it shows (None: all)
+                self._audio.want_channels = {c for c in want if isinstance(c, int) and not isinstance(c, bool)
+                                             and 1 <= c <= 4} if isinstance(want, list) else None
             if self._audio is not None and self._audio.mode == "send":
                 self._audio.start_sending(self._peer_listen, link.audio_key)
             mode = self._audio.mode if self._audio else "off"
@@ -630,6 +636,7 @@ class PartnerService:
             self._peer_listen = None
             if self._audio is not None:
                 self._audio.deck_mode = False
+                self._audio.want_channels = None
                 self._audio.stop_sending()
             mode = self._audio.mode if self._audio else "off"
         self._emit("audio_mode", mode=mode)
@@ -651,7 +658,7 @@ class PartnerService:
                 audio.stop_sending()
             if mode == "receive" and old != "receive":
                 port = audio.start_receiving(link.audio_key, link.peer_ip or None)
-                self._send(link, "audio_listen", {"port": port, "decks": True})
+                self._send(link, "audio_listen", {"port": port, "decks": True, "want": [1, 2]})
             if mode == "send" and self._peer_listen is not None:
                 audio.start_sending(self._peer_listen, link.audio_key)
         self._emit("audio_mode", mode=mode)
@@ -662,11 +669,12 @@ class PartnerService:
         if link is not None and not link.closed.is_set():
             self._send(link, "state", {"decks": [d.to_dict() for d in decks], "t": time.monotonic()})
 
-    def send_wave(self, deck_id: str, key: str, peaks: list[int]):
-        """A loaded track's overview (once per track): the partner draws it with our playhead."""
+    def send_wave(self, deck_id: str, key: str, parts: list[str]):
+        """A loaded track's waveform (state.pack_wave: once per track): the partner draws it on its copy of the deck."""
         link = self._link
         if link is not None and not link.closed.is_set():
-            self._send(link, "wave", {"deck_id": deck_id, "key": key, "peaks": peaks})
+            for i, data in enumerate(parts):
+                self._send(link, "wave", {"deck_id": deck_id, "key": key, "part": i, "parts": len(parts), "data": data})
 
     def disconnect(self):
         link = self._link
