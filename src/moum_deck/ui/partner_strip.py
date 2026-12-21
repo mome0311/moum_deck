@@ -30,6 +30,7 @@ class PartnerStrip(QWidget):
         super().__init__(parent)
         self.setFixedHeight(STRIP_H)
         self.short = False
+        self.audio_delay = 0.0                            # seconds; set by the window while the partner's audio is in
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.name = ""
         self.rtt_ms: float | None = None
@@ -79,6 +80,8 @@ class PartnerStrip(QWidget):
         self.update()
 
     def set_wave(self, deck_id: str, key: str, peaks: list[int]):
+        if deck_id not in ("1", "2", "3", "4") or not isinstance(key, str):
+            return                                          # only our four decks' worth is ever kept
         self.waves[deck_id] = (key, list(peaks))
         self.update()
 
@@ -89,7 +92,9 @@ class PartnerStrip(QWidget):
 
     def sync_target(self, d: DeckState) -> tuple[float, float] | None:
         """(BPM, place in the beat 0..1) of a partner deck right now, or None when it has no beat grid."""
-        phase = beat_phase_now(d, self._sent_at, time.monotonic())
+        # what we hear of the partner is `audio_delay` late (network + jitter buffer) when its audio is coming
+        # into our mix: line up with the beat as heard, not with the beat on its screen
+        phase = beat_phase_now(d, self._sent_at, time.monotonic() - self.audio_delay)
         bpm = effective_bpm(d)
         return (bpm, phase) if phase is not None and bpm > 0 else None
 
@@ -221,9 +226,7 @@ class PartnerStrip(QWidget):
             while step / d.duration * lane.width() < 6 and step < d.duration:
                 step *= 2
             p.setPen(QPen(QColor(theme.MUTE), 1))
-            t = d.grid_first
-            while t < 0:
-                t += step
+            t = d.grid_first % step                         # the first bar line at or after 0, in one step
             while t < d.duration:
                 gx = lane.left() + t / d.duration * lane.width()
                 p.drawLine(int(gx), int(lane.top() + 2), int(gx), int(lane.bottom() - 2))

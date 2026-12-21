@@ -748,3 +748,67 @@ def test_main_window_sends_the_overview_once_and_syncs_a_deck_to_the_partner(qtb
     finally:
         w._partner = None
         _close(w)
+
+
+def test_sync_to_the_partner_is_a_one_off_the_mixers_lock_does_not_undo(qtbot):
+    import numpy as np
+    from moum_deck.audio.analysis import BeatGrid
+    from moum_deck.ui.main_window import MainWindow
+    w = MainWindow()
+    try:
+        mixer = w.audio_engine.mixer
+        sr = mixer.samplerate
+        d1, d2 = mixer.decks["1"], mixer.decks["2"]
+        for d, bpm in ((d1, 128.0), (d2, 124.0)):
+            d.track = _silent_track(sr, 60)
+            d.beat_grid = BeatGrid(bpm, 0.0, 60.0 / bpm)
+        d1.playing = True
+        w._sync_to_partner_deck("2", 130.0, 0.0)
+        assert not d2.synced and d2.sync_master is None
+        want = d2.effective_bpm
+        assert abs(want - 130.0) < 0.5
+        for _ in range(20):                                                                   # many audio blocks later ...
+            mixer._sync_lock()
+        assert abs(d2.effective_bpm - want) < 1e-6                                           # ... still the partner's tempo
+    finally:
+        _close(w)
+
+
+def _silent_track(sr, seconds):
+    import numpy as np
+    return type("T", (), {"samples": np.zeros((sr * seconds, 2), dtype=np.float32), "duration_sec": float(seconds),
+                          "samplerate": sr})()
+
+
+def test_partner_input_that_would_break_the_band_is_refused(qtbot):
+    import time as _t
+
+    from moum_deck.ui import partner_strip as ps
+    strip = ps.PartnerStrip()
+    qtbot.addWidget(strip)
+    strip.resize(1200, ps.STRIP_H)
+    strip.show()
+    strip.set_link("Bob PC", 10.0)
+    for deck_id in ("5", "99", "x", "1" * 50):
+        strip.set_wave(deck_id, "k", [1, 2, 3])
+    for n in range(500):
+        strip.set_wave("1", f"key{n}", [1])
+    assert set(strip.waves) <= {"1", "2", "3", "4"} and len(strip.waves) == 1
+    d = DeckState("1", "A", True, True, "T", "A", 120.0, "", 0.0, position=5.0, duration=200.0, grid_bpm=120.0,
+                  grid_first=1e9)                                                             # an extreme first beat
+    strip.set_decks([d], peer_time=1.0, arrived=_t.monotonic())
+    t0 = _t.perf_counter()
+    strip.grab()
+    assert _t.perf_counter() - t0 < 0.5
+
+
+def test_a_bad_clock_value_from_the_partner_is_dropped_not_passed_on(pair):
+    a, b = pair
+    b.auto_pin = lambda: (wait_for(lambda: a.pin is not None) and a.pin)
+    assert dial(b, a)
+    assert wait_for(lambda: "connected" in a.kinds() and "connected" in b.kinds())
+    for n, bad in enumerate(("12", True, float("inf"), [1], None, 5.5)):
+        a.service._send(a.service._link, "state", {"decks": [{"deck_id": "1", "loaded": True, "title": f"t{n}"}], "t": bad})
+    assert wait_for(lambda: sum(1 for e in b.events if e["type"] == "state") == 6)
+    times = [e["peer_time"] for e in b.events if e["type"] == "state"]
+    assert times == [None, None, None, None, None, 5.5]

@@ -1469,6 +1469,9 @@ class MainWindow(QMainWindow):
         mixer = self.audio_engine.mixer
         chans = audio.channels() if audio.active else []
         keys = [remote_id(c) for c in chans]
+        # the partner's sound reaches us late (network one way + the jitter buffer): SYNC lines up with what is heard
+        rtt = self.partner_strip.rtt_ms or 0.0
+        self.partner_strip.audio_delay = 0.05 + rtt / 2000.0 if chans else 0.0
         if keys == self.mixer_widget.remote_keys:
             return
         if not chans:
@@ -1593,6 +1596,8 @@ class MainWindow(QMainWindow):
                         "warn")
             return
         deck.sync_to_bpm(bpm, phase, 1.0)
+        deck.synced = False                  # one-off: the mixer's SYNC lock would pull it back to OUR master's tempo
+        deck.sync_master = None
         self.notify(tr("Deck {letter} synced to the partner's deck", letter=theme.DECK_LETTERS[local_deck_id]), "done")
 
     def _publish_partner_state(self):

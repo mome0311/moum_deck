@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import math
 import os
 import socket
 import sys
@@ -554,7 +555,10 @@ class PartnerService:
                         link.rtt_ms = max(0.0, (time.monotonic() - ts) * 1000.0)
                         self._emit("rtt", rtt_ms=link.rtt_ms)
                 elif kind == "state":
-                    self._emit("state", decks=clean_decks(data.get("decks")), peer_time=data.get("t"),
+                    peer_t = data.get("t")
+                    if isinstance(peer_t, bool) or not isinstance(peer_t, (int, float)) or not math.isfinite(peer_t):
+                        peer_t = None                       # an older partner sends none; a bad one is not trusted
+                    self._emit("state", decks=clean_decks(data.get("decks")), peer_time=peer_t,
                                arrived=time.monotonic())
                 elif kind == "wave":
                     wave = clean_wave(data)
