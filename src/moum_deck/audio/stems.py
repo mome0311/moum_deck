@@ -32,7 +32,7 @@ COUNTED_SEC = 30.0              # a track counts as played (as in the mix video'
 MIN_FREE_BYTES = 500 * 1024 * 1024      # below this the stem files stop (the master recording goes on)
 WARN_FREE_BYTES = 4 * 1024 ** 3         # below this, starting with stems on shows a warning
 DISK_CHECK_SEC = 10.0
-SUBTYPE = "PCM_24"
+SUBTYPE = "FLOAT"      # 32-bit float: a deck alone may go past 1.0 (GAIN / EQ up) and must not be cut
 STOP_WAIT_SEC = 5.0
 
 logger = logging.getLogger(__name__)
@@ -124,7 +124,7 @@ class StemWriter:
             if seg.quiet_frames >= SILENCE_CLOSE_SEC * self.samplerate:
                 self._close(seg)
             return
-        seg.file.write(np.clip(np.nan_to_num(samples), -1.0, 1.0))
+        seg.file.write(np.nan_to_num(samples))
         seg.quiet_frames = 0
         seg.frames += n
         seg.sound_frames += n

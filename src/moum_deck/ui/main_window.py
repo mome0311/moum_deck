@@ -1993,6 +1993,9 @@ class MainWindow(QMainWindow):
         path = self.audio_engine.stop_recording()
         if deck_files is not None:
             self.notify(tr("Deck files saved: {path}", path=deck_files.folder), "done")
+            if deck_files.dropped_blocks:
+                self.notify(tr("The deck files lost {n} blocks (the disk was too slow); the recording itself is "
+                               "not affected.", n=deck_files.dropped_blocks), "warn")
         self.header.set_recording(None)
         video, self._mix_video = self._mix_video, None
         if path:

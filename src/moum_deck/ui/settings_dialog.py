@@ -573,7 +573,7 @@ class SettingsPage(QWidget):
         deck_note = label(tr("For laying the mix out in a DAW such as Ableton Live. Next to the recording, a folder "
                              "\"(decks)\" gets one WAV per track and deck, in the sound that went into the master "
                              "(fader and crossfader included), with its start position in the name and in "
-                             "positions.json. Uses about 1 GB per hour per deck. The partner PC's decks are not "
+                             "positions.json. Uses about 1.3 GB per hour per deck. The partner PC's decks are not "
                              "included."), 14, 500, theme.MUTE)
         deck_note.setWordWrap(True)
         rl.addWidget(deck_note)

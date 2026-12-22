@@ -65,11 +65,13 @@ JA_MAIN = {
         "音声エラー: {n} ブロックを無音で再生しました ({msg})。詳しくはログにあります。",
     "Recording audio and video to {path}": "音声と映像を録画中: {path}",
     "Also save each deck's tracks as separate files": "デッキごと・曲ごとのファイルも保存する",
-    "For laying the mix out in a DAW such as Ableton Live. Next to the recording, a folder \"(decks)\" gets one WAV per track and deck, in the sound that went into the master (fader and crossfader included), with its start position in the name and in positions.json. Uses about 1 GB per hour per deck. The partner PC's decks are not included.":
-        "Ableton Live などの DAW でミックスを組み直すための機能です。録音の隣の「(decks)」フォルダに、曲とデッキごとの WAV を保存します。マスターに入った音（フェーダーとクロスフェーダーを含む）で、開始位置は名前と positions.json に入ります。1デッキあたり1時間で約 1 GB 使います。パートナー PC のデッキは含みません。",
+    "For laying the mix out in a DAW such as Ableton Live. Next to the recording, a folder \"(decks)\" gets one WAV per track and deck, in the sound that went into the master (fader and crossfader included), with its start position in the name and in positions.json. Uses about 1.3 GB per hour per deck. The partner PC's decks are not included.":
+        "Ableton Live などの DAW でミックスを組み直すための機能です。録音の隣の「(decks)」フォルダに、曲とデッキごとの WAV を保存します。マスターに入った音（フェーダーとクロスフェーダーを含む）で、開始位置は名前と positions.json に入ります。1デッキあたり1時間で約 1.3 GB 使います。パートナー PC のデッキは含みません。",
     "Could not start the separate deck files:\n{exc}": "デッキごとのファイルを始められませんでした:\n{exc}",
     "Only {gb:.1f} GB of disk space is left; the deck files may not fit a long set.":
         "ディスクの空きが {gb:.1f} GB しかありません。長いセットではデッキごとのファイルが収まらないかもしれません。",
+    "The deck files lost {n} blocks (the disk was too slow); the recording itself is not affected.":
+        "デッキごとのファイルで {n} ブロックが欠けました (ディスクが追いつきませんでした)。録音そのものには影響しません。",
     "Deck files saved: {path}": "デッキごとのファイルを保存しました: {path}",
     "The separate deck files stopped: the disk is nearly full. The recording goes on.":
         "ディスクの空きがほとんどないため、デッキごとのファイルを止めました。録音は続きます。",

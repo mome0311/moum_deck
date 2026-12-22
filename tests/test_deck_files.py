@@ -67,13 +67,14 @@ def test_a_deck_that_goes_quiet_ends_its_file_and_a_long_track_counts_for_the_se
     assert first["in_setlist"] and first["sound_sec"] == 31.0 and again["start_sec"] == 62.0 and not again["in_setlist"]
 
 
-def test_stopping_the_set_closes_every_file_and_a_loud_block_is_clipped(tmp_path):
+def test_stopping_the_set_closes_every_file_and_a_loud_deck_is_not_cut(tmp_path):
     w = StemWriter(tmp_path / "d", SR, _names)
     _run(w, 0.5, lambda i: {"1": (1, _block(3.0)), "2": (1, _block(-3.0))})
     w.finish()
     for p in (tmp_path / "d").glob("*.wav"):
         samples, _ = sf.read(str(p))
-        assert abs(samples).max() <= 1.0 and len(samples) == SR // 2
+        assert abs(abs(samples).max() - 3.0) < 1e-6 and len(samples) == SR // 2      # float: kept as it was
+        assert sf.info(str(p)).subtype == "FLOAT"
 
 
 def test_low_disk_space_stops_the_files_but_keeps_what_was_written(tmp_path):
