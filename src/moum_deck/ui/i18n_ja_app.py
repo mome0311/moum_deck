@@ -92,6 +92,7 @@ JA_MAIN = {
     "DAW outputs: choose a device first.": "DAW 出力: 先にデバイスを選んでください。",
     "Could not open the deck outputs on {device}:\n{exc}\n\nThe other outputs are not affected. Pick a device with enough channels (2 per deck).":
         "{device} でデッキ出力を開けませんでした:\n{exc}\n\nほかの出力には影響しません。チャンネル数が足りるデバイスを選んでください (1デッキあたり2チャンネル)。",
+    "DAW outputs could not be opened on {device}: {exc}": "DAW 出力を {device} で開けませんでした: {exc}",
     "DAW outputs are on: {device}, {n} channels": "DAW 出力を開始しました: {device}、{n} チャンネル",
     "Recording audio only (video is off in Rec settings): {path}":
         "音声のみを録音中 (録画設定で映像がオフです): {path}",

@@ -27,6 +27,7 @@ import sounddevice as sd
 from .deck import Deck, next_stamp
 from .decode import ENGINE_SAMPLERATE
 from .dsp import LIMITER_CEILING, DeckChain, LevelMeter, SweepFilter, ThreeBandEQ
+from .drift_ring import DriftRing
 from .recorder import Recorder
 from .stems import StemRecorder
 
@@ -566,6 +567,7 @@ class DeckOutputConfig:
     dry: bool = False                    # the sound before GAIN / EQ / FILTER / FX / fader instead of what was heard
     first_channel: int = 0
     buffer_frames: int = DEFAULT_BLOCK_SIZE
+    decks: tuple = ()                    # the deck ids to send (the ones on show); empty = every deck of the engine
 
 
 def status_has_dropout(status) -> bool:  # noqa: ANN001
@@ -711,7 +713,8 @@ class AudioEngine:
         self._lock = threading.Lock()
         self.recorder = Recorder()
         self._deck_out_stream = None          # the deck-output stream (see open_deck_outputs)
-        self._deck_out_rings: dict[str, RingBuffer] = {}
+        self._deck_out_ring: DriftRing | None = None
+        self.deck_out_decks: tuple = ()       # the deck ids the deck outputs carry
         self._deck_out_pairs: dict[str, tuple[int, int]] = {}
         self.deck_out_channels = 0            # channels the deck-output stream was opened with
         self.stems = None                     # audio/stems.py: StemRecorder while "deck files" are being recorded
@@ -744,17 +747,19 @@ class AudioEngine:
         self.mixer.stem_dry = dry
         self.mixer.stem_sink = self.stems.push
 
-    def deck_output_pairs(self, first_channel: int = 0) -> dict[str, tuple[int, int]]:
-        """Deck id -> its output channel pair (0-based), our decks in order, two channels each."""
+    def deck_output_pairs(self, first_channel: int = 0, decks=()) -> dict[str, tuple[int, int]]:
+        """Deck id -> its output channel pair (0-based), the decks in order, two channels each. `decks`: the
+        ones to send (the decks on show: two or four); empty = all of the engine's."""
+        ids = [d for d in (decks or self.mixer.decks) if d in self.mixer.decks]
         return {deck_id: (first_channel + 2 * i, first_channel + 2 * i + 1)
-                for i, deck_id in enumerate(sorted(self.mixer.decks, key=lambda d: (len(str(d)), str(d))))}
+                for i, deck_id in enumerate(sorted(ids, key=lambda d: (len(str(d)), str(d))))}
 
     def open_deck_outputs(self, cfg: DeckOutputConfig):
         """Open the deck-output stream (raises when the device cannot take that many channels). Each deck's
         sound is written to a ring in the engine tick and read by this stream's own callback, so the
         device may run on its own clock - like the headphone stream. Closed with close_deck_outputs()."""
         self.close_deck_outputs()
-        pairs = self.deck_output_pairs(cfg.first_channel)
+        pairs = self.deck_output_pairs(cfg.first_channel, cfg.decks)
         need = max((r for _l, r in pairs.values()), default=1) + 1
         device = resolve_device(cfg.device_name_or_index, cfg.hostapi_name)
         try:
@@ -764,15 +769,16 @@ class AudioEngine:
         if device_max < need:
             raise ValueError(f"this device has {device_max} output channels; {need} are needed for "
                              f"{len(pairs)} decks (channels {cfg.first_channel + 1}-{need})")
-        rings = {d: RingBuffer(capacity_frames=self.samplerate, target_frames=ring_target_frames(cfg.buffer_frames))
-                 for d in pairs}
+        order = list(pairs)                                  # ring column 2k, 2k+1 = the k-th deck
+        ring = DriftRing(2 * len(order), self.samplerate, 2 * int(cfg.buffer_frames))     # a cushion of two blocks: the engine writes in blocks of its own size
 
         def callback(outdata: np.ndarray, frames: int, time_info, status):  # noqa: ANN001
             outdata.fill(0)
-            for deck_id, (left, right) in pairs.items():
-                block = rings[deck_id].read(frames)
-                outdata[:, left] = block[:, 0]
-                outdata[:, right] = block[:, 1]
+            block = ring.read(frames)
+            for k, deck_id in enumerate(order):
+                left, right = pairs[deck_id]
+                outdata[:, left] = block[:, 2 * k]
+                outdata[:, right] = block[:, 2 * k + 1]
 
         def open_stream(channels):
             return sd.OutputStream(samplerate=self.samplerate, blocksize=cfg.buffer_frames, channels=channels,
@@ -784,8 +790,7 @@ class AudioEngine:
                 raise
             stream = open_stream(device_max)         # some host APIs only take the device's full channel count
             need = device_max
-        for ring in rings.values():
-            ring.clear()
+        ring.clear()
         try:
             stream.start()
         except Exception:
@@ -794,25 +799,32 @@ class AudioEngine:
             except Exception:  # noqa: BLE001
                 pass
             raise
-        self._deck_out_rings, self._deck_out_pairs = rings, pairs
+        self._deck_out_ring, self._deck_out_pairs = ring, pairs
+        self.deck_out_decks = tuple(order)
         self._deck_out_stream = stream
         self.deck_out_channels = need
         self.mixer.deck_out_dry = cfg.dry
         self.mixer.deck_out_sink = self._write_deck_outputs
 
     def _write_deck_outputs(self, num_frames: int, blocks: dict):
-        """Called by the mixer every tick (the audio thread): a deck with nothing to send writes silence, so
-        every ring advances together and the decks stay aligned."""
-        rings = self._deck_out_rings
-        for deck_id, ring in rings.items():
+        """Called by the mixer every tick (the audio thread): one block with every deck's pair side by side
+        (a deck with nothing to send is silence), so the decks always stay aligned."""
+        ring = self._deck_out_ring
+        if ring is None:
+            return
+        out = np.zeros((num_frames, ring.channels), dtype=np.float32)
+        for k, deck_id in enumerate(self.deck_out_decks):
             block = blocks.get(deck_id)
-            ring.write(block if block is not None else np.zeros((num_frames, 2), dtype=np.float32))
+            if block is not None:
+                out[:, 2 * k:2 * k + 2] = block
+        ring.write(out)
 
     def close_deck_outputs(self):
         self.mixer.deck_out_sink = None
         stream, self._deck_out_stream = self._deck_out_stream, None
-        self._deck_out_rings = {}
+        self._deck_out_ring = None
         self._deck_out_pairs = {}
+        self.deck_out_decks = ()
         self.deck_out_channels = 0
         if stream is not None:
             try:

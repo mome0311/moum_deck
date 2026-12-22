@@ -626,6 +626,8 @@ class MainWindow(QMainWindow):
         self._apply_short_screen()
         for key, action in getattr(self, "deck_layout_actions", {}).items():
             action.setChecked(key == str(4 if four else 2))
+        if getattr(self, "audio_engine", None) is not None and getattr(self, "settings", None) is not None:
+            self._apply_deck_outputs(only_if_changed=True)      # the DAW outputs follow the decks on show
 
     # below this window height (1366x768 and other laptop screens) the gaps, the header and
     # the strip margins tighten so the library keeps more rows
@@ -1348,31 +1350,42 @@ class MainWindow(QMainWindow):
 
     def _on_deck_out_changed(self):
         self.settings.save()
-        self._apply_deck_outputs(warn=True)
+        self._apply_deck_outputs(dialog=True)
 
-    def _apply_deck_outputs(self, warn: bool = False):
-        """(Re)open the deck outputs (Settings > Recording > DAW outputs) as the settings say; a device that
-        cannot be opened is reported and leaves the normal outputs untouched."""
+    def _apply_deck_outputs(self, dialog: bool = False, only_if_changed: bool = False):
+        """(Re)open the deck outputs (Settings > Recording > DAW outputs) for the decks on show; a device that
+        cannot be opened leaves the normal outputs untouched. `dialog`: the user just switched it on, so a
+        failure is a dialog; otherwise (start-up, a new audio setup) it is one note, so a missing
+        VoiceMeeter does not greet the DJ with a dialog every time. only_if_changed: a layout change
+        reopens only when the decks on show are not the ones already sent."""
         from ..audio.engine import DeckOutputConfig
 
         s = self.settings
         engine = self.audio_engine
+        decks = tuple(self._local_deck_ids())
+        if only_if_changed and (not s.deck_out_enabled or engine.deck_out_decks == decks
+                                or (not engine.deck_out_decks and not s.deck_out_device)):
+            return
         engine.close_deck_outputs()
         if not s.deck_out_enabled:
             return
         if not s.deck_out_device:
-            if warn:
+            if dialog:
                 self.notify(tr("DAW outputs: choose a device first."), "info")
             return
         try:
             engine.open_deck_outputs(DeckOutputConfig(
                 device_name_or_index=s.deck_out_device, hostapi_name=s.deck_out_hostapi, dry=s.deck_out_dry,
-                first_channel=s.deck_out_first_channel))
+                first_channel=s.deck_out_first_channel, decks=decks))
         except Exception as exc:  # noqa: BLE001 - the master output is not affected
             logger.warning("deck outputs could not be opened: %s", exc)
-            self._warn(tr("DAW outputs"), tr("Could not open the deck outputs on {device}:\n{exc}\n\nThe other "
-                                              "outputs are not affected. Pick a device with enough channels "
-                                              "(2 per deck).", device=s.deck_out_device, exc=exc))
+            if dialog:
+                self._warn(tr("DAW outputs"), tr("Could not open the deck outputs on {device}:\n{exc}\n\nThe other "
+                                                  "outputs are not affected. Pick a device with enough channels "
+                                                  "(2 per deck).", device=s.deck_out_device, exc=exc))
+            else:
+                self.notify(tr("DAW outputs could not be opened on {device}: {exc}", device=s.deck_out_device,
+                               exc=exc), "warn")
             return
         self.notify(tr("DAW outputs are on: {device}, {n} channels", device=s.deck_out_device,
                        n=engine.deck_out_channels), "done")

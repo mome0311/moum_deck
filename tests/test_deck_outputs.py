@@ -82,7 +82,7 @@ def test_each_deck_sound_arrives_on_its_own_channels_as_heard(monkeypatch):
     engine.open_deck_outputs(DeckOutputConfig("Dev", first_channel=2))
     assert made[0].kw["channels"] == 6 and made[0].started and engine.deck_out_channels == 6
     out = _run(engine, made)
-    assert np.allclose(out[:, :2], 0) and np.allclose(out[:, 6:], 0) if out.shape[1] > 6 else True
+    assert np.allclose(out[:, :2], 0)
     assert abs(out[:, 2]).max() > 0.05 and np.allclose(out[:, 2], out[:, 3])        # deck A on 3/4
     assert np.allclose(out[:, 4:6], 0)                                              # deck B silent on 5/6
     engine.close_deck_outputs()
@@ -173,7 +173,7 @@ def test_the_window_reports_a_device_that_cannot_be_opened_and_keeps_playing(qtb
         monkeypatch.setattr(w.audio_engine, "open_deck_outputs",
                             lambda cfg: (_ for _ in ()).throw(ValueError("this device has 2 output channels")))
         w.settings.deck_out_enabled, w.settings.deck_out_device = True, "Some device"
-        w._apply_deck_outputs(warn=True)
+        w._apply_deck_outputs(dialog=True)
         assert warned and "2 output channels" in warned[0] and w.audio_engine.mixer.deck_out_sink is None
         w.settings.deck_out_enabled = False
         w._apply_deck_outputs()
@@ -202,3 +202,121 @@ def test_the_settings_page_edits_the_deck_output_settings(qtbot, monkeypatch):
     page._deck_out_edited()
     assert seen and (s.deck_out_device, s.deck_out_hostapi) == ("Potato", "MME")
     assert s.deck_out_first_channel == 4 and s.deck_out_dry and s.deck_out_enabled
+
+
+def test_only_the_decks_on_show_take_channels_even_in_a_four_deck_engine(monkeypatch):
+    made = _patch(monkeypatch, 4)                       # a 4-output interface
+    engine = _engine(4)                                 # the app's engine always has four decks
+    engine.open_deck_outputs(DeckOutputConfig("Dev", decks=("1", "2")))
+    assert made[0].kw["channels"] == 4 and engine.deck_out_decks == ("1", "2")
+    engine.close_deck_outputs()
+    # a first pair of 3-4 on an 8-channel device (VoiceMeeter Potato) with two decks: 4 + 2 = 6 channels
+    made2 = _patch(monkeypatch, 8)
+    engine.open_deck_outputs(DeckOutputConfig("Dev", first_channel=2, decks=("1", "2")))
+    assert made2[0].kw["channels"] == 6
+    engine.close_deck_outputs()
+    with pytest.raises(ValueError, match="8 are needed"):
+        _patch(monkeypatch, 4)
+        engine.open_deck_outputs(DeckOutputConfig("Dev"))             # all four decks do need 8
+
+
+def test_the_window_follows_the_decks_on_show(qtbot, monkeypatch):
+    from moum_deck.ui.main_window import MainWindow
+
+    w = MainWindow()
+    try:
+        opened = []
+        monkeypatch.setattr(w.audio_engine, "open_deck_outputs", lambda cfg: opened.append(cfg.decks))
+        w.settings.deck_out_enabled, w.settings.deck_out_device = True, "Dev"
+        w.settings.deck_count = 2
+        w._apply_deck_outputs()
+        assert opened == [("1", "2")]
+        w.audio_engine.deck_out_decks = ("1", "2")                  # what the stream now carries
+        w._apply_deck_outputs(only_if_changed=True)
+        assert len(opened) == 1                                     # unchanged: not reopened
+        w._set_deck_count(4)
+        assert opened[-1] == ("1", "2", "3", "4")
+    finally:
+        w.close()
+        w.controller_manager.stop()
+        w.usb_watcher.stop()
+        w.audio_engine.close()
+        w.library.close_all()
+
+
+def test_a_missing_device_at_start_up_is_one_note_not_a_dialog(qtbot, monkeypatch):
+    from moum_deck.ui.main_window import MainWindow
+
+    w = MainWindow()
+    try:
+        warned, notes = [], []
+        monkeypatch.setattr(w, "_warn", lambda title, text: warned.append(text))
+        monkeypatch.setattr(w, "notify", lambda text, kind="info": notes.append((text, kind)))
+        monkeypatch.setattr(w.audio_engine, "open_deck_outputs",
+                            lambda cfg: (_ for _ in ()).throw(ValueError("no such device")))
+        w.settings.deck_out_enabled, w.settings.deck_out_device = True, "VoiceMeeter"
+        w._apply_deck_outputs()                                     # start-up / audio re-setup
+        assert not warned and len(notes) == 1 and notes[0][1] == "warn" and "no such device" in notes[0][0]
+        w._apply_deck_outputs(dialog=True)                          # the user switched it on
+        assert len(warned) == 1
+    finally:
+        w.close()
+        w.controller_manager.stop()
+        w.usb_watcher.stop()
+        w.audio_engine.close()
+        w.library.close_all()
+
+
+# ---- clock drift between the engine and the device ------------------------------------------------
+
+def _simulate(ppm, seconds, write_frames=512, read_frames=480):
+    """The engine writes `write_frames` every tick on one clock; the device reads `read_frames` on a clock
+    `ppm` parts per million fast. Two channels carry the same sine, a third a different one."""
+    from moum_deck.audio.drift_ring import DriftRing
+
+    ring = DriftRing(3, SR, target_frames=1024)
+    t_write, t_read = 0.0, 0.0
+    dt_write = write_frames / SR
+    dt_read = read_frames / (SR * (1 + ppm * 1e-6))
+    pos = 0
+    outs = []
+    while t_read < seconds:
+        if t_write <= t_read:
+            n = np.arange(pos, pos + write_frames)
+            a = np.sin(2 * np.pi * 440 * n / SR).astype(np.float32)
+            ring.write(np.column_stack([a, a, 0.5 * a]))
+            pos += write_frames
+            t_write += dt_write
+        else:
+            outs.append(ring.read(read_frames))
+            t_read += dt_read
+    return ring, np.concatenate(outs)
+
+
+@pytest.mark.parametrize("ppm", [50, -50, 300])
+def test_a_clock_difference_costs_no_drop_and_no_gap_over_ten_minutes(ppm):
+    ring, out = _simulate(ppm, 600.0)
+    assert ring.underruns <= 1 and ring.overruns == 0, (ring.underruns, ring.overruns)   # (one while the cushion forms)
+    body = out[SR:]                                                  # after the first second
+    # a continuous 440 Hz sine: no step bigger than the sine itself can make (no gap, no jump)
+    steps = np.abs(np.diff(body[:, 0]))
+    assert steps.max() < 0.07, steps.max()
+    assert abs(ring.adjust_ppm) < 3000
+
+
+def test_the_channels_of_the_ring_stay_aligned_while_the_speed_is_bent():
+    ring, out = _simulate(50, 120.0)
+    body = out[SR:]
+    assert np.array_equal(body[:, 0], body[:, 1])                    # same ratio, same samples
+    assert np.allclose(body[:, 2], 0.5 * body[:, 0], atol=1e-6)
+
+
+def test_the_deck_output_stream_uses_the_drift_ring_and_keeps_the_decks_in_time(monkeypatch):
+    made = _patch(monkeypatch, 4)
+    engine = _engine(2)
+    for d in engine.mixer.decks.values():
+        d.play_pause_toggle()
+    engine.open_deck_outputs(DeckOutputConfig("Dev", dry=True))
+    out = _run(engine, made)
+    assert np.allclose(out[:, 0], out[:, 2], atol=1e-6)              # both decks play the same track: identical
+    assert engine._deck_out_ring is not None and engine._deck_out_ring.channels == 4
