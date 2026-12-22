@@ -231,7 +231,7 @@ def test_the_window_follows_the_decks_on_show(qtbot, monkeypatch):
         w.settings.deck_count = 2
         w._apply_deck_outputs()
         assert opened == [("1", "2")]
-        w.audio_engine.deck_out_decks = ("1", "2")                  # what the stream now carries
+        w.audio_engine._deck_out = (None, ("1", "2"), w.audio_engine.master_block_frames)   # what the stream carries
         w._apply_deck_outputs(only_if_changed=True)
         assert len(opened) == 1                                     # unchanged: not reopened
         w._set_deck_count(4)
@@ -319,4 +319,82 @@ def test_the_deck_output_stream_uses_the_drift_ring_and_keeps_the_decks_in_time(
     engine.open_deck_outputs(DeckOutputConfig("Dev", dry=True))
     out = _run(engine, made)
     assert np.allclose(out[:, 0], out[:, 2], atol=1e-6)              # both decks play the same track: identical
-    assert engine._deck_out_ring is not None and engine._deck_out_ring.channels == 4
+    assert engine.deck_out_ring is not None and engine.deck_out_ring.channels == 4
+
+
+@pytest.mark.parametrize("engine_block", [128, 512, 1024, 2048])
+def test_the_cushion_follows_the_engine_block_and_no_block_is_lost_over_ten_minutes(engine_block):
+    """8 channels, 512-frame device blocks, a clock 50 ppm off, the engine writing 128..2048 frames per tick."""
+    from moum_deck.audio.drift_ring import DriftRing
+
+    cushion = 2 * max(engine_block, 512) + 512        # what open_deck_outputs builds
+    ring = DriftRing(8, SR, target_frames=cushion)
+    t_write = t_read = 0.0
+    dt_write = engine_block / SR
+    dt_read = 512 / (SR * (1 + 50e-6))
+    pos = 0
+    last = None
+    big_steps = 0
+    while t_read < 600.0:
+        if t_write <= t_read:
+            n = np.arange(pos, pos + engine_block)
+            a = np.sin(2 * np.pi * 440 * n / SR).astype(np.float32)
+            ring.write(np.tile(a[:, None], (1, 8)))
+            pos += engine_block
+            t_write += dt_write
+        else:
+            block = ring.read(512)
+            if t_read > 2.0:
+                steps = np.abs(np.diff(np.concatenate([[last], block[:, 0]]) if last is not None else block[:, 0]))
+                big_steps += int((steps > 0.07).sum())
+            last = block[-1, 0]
+            t_read += dt_read
+    assert ring.underruns <= 1 and ring.overruns == 0, (ring.underruns, ring.overruns)
+    assert big_steps == 0 and abs(ring.adjust_ppm) < 1000      # no gap, and the pitch was hardly bent
+
+
+def test_the_engine_block_sizes_the_cushion_and_a_new_master_buffer_reopens(monkeypatch):
+    made = _patch(monkeypatch, 8)
+    engine = _engine(4)
+    engine.open_deck_outputs(DeckOutputConfig("Dev", buffer_frames=512, engine_frames=2048))
+    assert engine.deck_out_ring.target == 2 * 2048 + 512
+    assert engine.deck_out_key == (("1", "2", "3", "4"), 2048)
+    engine.master_block_frames = 256
+    engine.open_deck_outputs(DeckOutputConfig("Dev", buffer_frames=512))      # 0 = the engine's own block
+    assert engine.deck_out_ring.target == 2 * 512 + 512 and engine.deck_out_key[1] == 256
+
+
+def test_the_window_reopens_when_the_master_buffer_changes(qtbot, monkeypatch):
+    from moum_deck.ui.main_window import MainWindow
+
+    w = MainWindow()
+    try:
+        opened = []
+        monkeypatch.setattr(w.audio_engine, "open_deck_outputs", lambda cfg: opened.append(cfg.engine_frames))
+        w.settings.deck_out_enabled, w.settings.deck_out_device = True, "Dev"
+        w.audio_engine.master_block_frames = 512
+        w._apply_deck_outputs(only_if_changed=True)
+        assert opened == [512]
+        w.audio_engine._deck_out = (None, tuple(w._local_deck_ids()), 512)
+        w._apply_deck_outputs(only_if_changed=True)
+        assert opened == [512]                                       # same decks, same block: left alone
+        w.audio_engine.master_block_frames = 2048                    # the auto buffer grew
+        w._apply_deck_outputs(only_if_changed=True)
+        assert opened == [512, 2048]
+    finally:
+        w.close()
+        w.controller_manager.stop()
+        w.usb_watcher.stop()
+        w.audio_engine.close()
+        w.library.close_all()
+
+
+def test_configure_outputs_records_the_master_block(monkeypatch):
+    from test_audit_fixes import _patch_devices
+
+    _patch_devices(monkeypatch, 4)
+    engine = _engine(2)
+    engine.configure_outputs([eng.OutputDeviceConfig("c1", "Speakers (Traktor Kontrol S2 MK3)", True,
+                                                     buffer_frames=1024)])
+    assert engine.master_block_frames == 1024
+    engine.close()

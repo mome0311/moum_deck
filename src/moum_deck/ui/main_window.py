@@ -1357,14 +1357,14 @@ class MainWindow(QMainWindow):
         cannot be opened leaves the normal outputs untouched. `dialog`: the user just switched it on, so a
         failure is a dialog; otherwise (start-up, a new audio setup) it is one note, so a missing
         VoiceMeeter does not greet the DJ with a dialog every time. only_if_changed: a layout change
-        reopens only when the decks on show are not the ones already sent."""
+        reopens only when the decks on show, or the master's buffer, are not the ones the open outputs were built for."""
         from ..audio.engine import DeckOutputConfig
 
         s = self.settings
         engine = self.audio_engine
         decks = tuple(self._local_deck_ids())
-        if only_if_changed and (not s.deck_out_enabled or engine.deck_out_decks == decks
-                                or (not engine.deck_out_decks and not s.deck_out_device)):
+        if only_if_changed and (not s.deck_out_enabled or not s.deck_out_device
+                                or engine.deck_out_key == (decks, engine.master_block_frames)):
             return
         engine.close_deck_outputs()
         if not s.deck_out_enabled:
@@ -1376,7 +1376,8 @@ class MainWindow(QMainWindow):
         try:
             engine.open_deck_outputs(DeckOutputConfig(
                 device_name_or_index=s.deck_out_device, hostapi_name=s.deck_out_hostapi, dry=s.deck_out_dry,
-                first_channel=s.deck_out_first_channel, decks=decks))
+                first_channel=s.deck_out_first_channel, decks=decks,
+                engine_frames=engine.master_block_frames))
         except Exception as exc:  # noqa: BLE001 - the master output is not affected
             logger.warning("deck outputs could not be opened: %s", exc)
             if dialog:
@@ -3993,7 +3994,7 @@ class MainWindow(QMainWindow):
                     return False
                 self._warn(tr("Audio output"), tr("Could not open the output device:\n{exc}", exc=exc))
                 return False
-            self._apply_deck_outputs()
+            self._apply_deck_outputs(only_if_changed=True)    # (a new master buffer needs a new cushion)
             if auto:
                 self._auto_dropouts_seen = self.audio_engine.dropout_count
                 self._auto_policy.reset()

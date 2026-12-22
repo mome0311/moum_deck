@@ -567,6 +567,7 @@ class DeckOutputConfig:
     dry: bool = False                    # the sound before GAIN / EQ / FILTER / FX / fader instead of what was heard
     first_channel: int = 0
     buffer_frames: int = DEFAULT_BLOCK_SIZE
+    engine_frames: int = 0               # the block the engine writes per tick (the master stream's); 0 = the engine's own
     decks: tuple = ()                    # the deck ids to send (the ones on show); empty = every deck of the engine
 
 
@@ -713,9 +714,8 @@ class AudioEngine:
         self._lock = threading.Lock()
         self.recorder = Recorder()
         self._deck_out_stream = None          # the deck-output stream (see open_deck_outputs)
-        self._deck_out_ring: DriftRing | None = None
-        self.deck_out_decks: tuple = ()       # the deck ids the deck outputs carry
-        self._deck_out_pairs: dict[str, tuple[int, int]] = {}
+        self._deck_out: tuple | None = None   # (ring, deck ids, engine block): ONE value, replaced as a whole
+        self.master_block_frames = DEFAULT_BLOCK_SIZE     # the block the engine writes per tick (the master stream's)
         self.deck_out_channels = 0            # channels the deck-output stream was opened with
         self.stems = None                     # audio/stems.py: StemRecorder while "deck files" are being recorded
         self._stems_done: list = []
@@ -770,7 +770,12 @@ class AudioEngine:
             raise ValueError(f"this device has {device_max} output channels; {need} are needed for "
                              f"{len(pairs)} decks (channels {cfg.first_channel + 1}-{need})")
         order = list(pairs)                                  # ring column 2k, 2k+1 = the k-th deck
-        ring = DriftRing(2 * len(order), self.samplerate, 2 * int(cfg.buffer_frames))     # a cushion of two blocks: the engine writes in blocks of its own size
+        # The cushion must hold the engine's block (written whole, every tick) and the device's block (read
+        # whole): the bigger of the two twice over, plus the device's block. A master buffer of 2048 with a
+        # device block of 512 needs ~4600 frames; a cushion sized by the device alone ran dry every block.
+        engine_frames = int(cfg.engine_frames or self.master_block_frames)
+        ring = DriftRing(2 * len(order), self.samplerate,
+                         2 * max(engine_frames, int(cfg.buffer_frames)) + int(cfg.buffer_frames))
 
         def callback(outdata: np.ndarray, frames: int, time_info, status):  # noqa: ANN001
             outdata.fill(0)
@@ -799,21 +804,35 @@ class AudioEngine:
             except Exception:  # noqa: BLE001
                 pass
             raise
-        self._deck_out_ring, self._deck_out_pairs = ring, pairs
-        self.deck_out_decks = tuple(order)
+        self._deck_out = (ring, tuple(order), engine_frames)
         self._deck_out_stream = stream
         self.deck_out_channels = need
         self.mixer.deck_out_dry = cfg.dry
         self.mixer.deck_out_sink = self._write_deck_outputs
 
+    @property
+    def deck_out_decks(self) -> tuple:
+        """The deck ids the open deck outputs carry (empty when closed)."""
+        return self._deck_out[1] if self._deck_out else ()
+
+    @property
+    def deck_out_key(self):
+        """What the open deck outputs were built for: (deck ids, the engine's block). None when closed."""
+        return self._deck_out[1:] if self._deck_out else None
+
+    @property
+    def deck_out_ring(self):
+        return self._deck_out[0] if self._deck_out else None
+
     def _write_deck_outputs(self, num_frames: int, blocks: dict):
         """Called by the mixer every tick (the audio thread): one block with every deck's pair side by side
         (a deck with nothing to send is silence), so the decks always stay aligned."""
-        ring = self._deck_out_ring
-        if ring is None:
+        state = self._deck_out                    # read once: the ring and its decks always belong together
+        if state is None:
             return
+        ring, decks, _ = state
         out = np.zeros((num_frames, ring.channels), dtype=np.float32)
-        for k, deck_id in enumerate(self.deck_out_decks):
+        for k, deck_id in enumerate(decks):
             block = blocks.get(deck_id)
             if block is not None:
                 out[:, 2 * k:2 * k + 2] = block
@@ -822,9 +841,7 @@ class AudioEngine:
     def close_deck_outputs(self):
         self.mixer.deck_out_sink = None
         stream, self._deck_out_stream = self._deck_out_stream, None
-        self._deck_out_ring = None
-        self._deck_out_pairs = {}
-        self.deck_out_decks = ()
+        self._deck_out = None
         self.deck_out_channels = 0
         if stream is not None:
             try:
@@ -862,6 +879,8 @@ class AudioEngine:
         if primary is None and configs:
             primary = configs[0]
         self._primary_controller_id = primary.controller_id if primary else None
+        if primary is not None:
+            self.master_block_frames = int(primary.buffer_frames)
 
         for cfg in configs:
             if cfg.controller_id not in self.mixer.cue_buses:
