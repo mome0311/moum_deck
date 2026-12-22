@@ -1,0 +1,245 @@
+"""Per-deck, per-track recordings made alongside ● Rec, to be laid out in a DAW (Ableton Live etc.).
+
+What each file holds is what that deck contributed to the master: its sound after GAIN / EQ / FILTER / FX,
+the channel fader, the crossfader and the master level - so the files laid at their positions add up
+to the master recording (apart from the master limiter, which acts on the sum). A new file starts
+whenever a different track is loaded on the deck, and again after the deck has been silent for
+SILENCE_CLOSE_SEC; the position of each file in the recording is in its name and in positions.json.
+The partner PC's decks are not included. Headphone cue is never recorded.
+
+Like the master recorder, nothing here touches the disk on the audio thread: push() only does a
+non-blocking queue put, and a writer thread does all the file work (StemWriter, which is plain
+synchronous code so it can be tested without threads).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import queue
+import re
+import shutil
+import threading
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import soundfile as sf
+
+QUEUE_MAXSIZE = 600
+SILENCE_CLOSE_SEC = 30.0        # a deck silent for this long ends its file; the next sound starts a new one
+COUNTED_SEC = 30.0              # a track counts as played (as in the mix video's setlist) after this much sound
+MIN_FREE_BYTES = 500 * 1024 * 1024      # below this the stem files stop (the master recording goes on)
+WARN_FREE_BYTES = 4 * 1024 ** 3         # below this, starting with stems on shows a warning
+DISK_CHECK_SEC = 10.0
+SUBTYPE = "PCM_24"
+STOP_WAIT_SEC = 5.0
+
+logger = logging.getLogger(__name__)
+
+_BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+
+
+def clean_name(text: str, limit: int = 60) -> str:
+    text = _BAD.sub("", text or "").strip(" .")
+    text = re.sub(r"\s+", " ", text)
+    return text[:limit].rstrip(" .") or "track"
+
+
+def clock_text(sec: float) -> str:
+    sec = int(sec)
+    return f"{sec // 3600:d}-{sec % 3600 // 60:02d}-{sec % 60:02d}"
+
+
+def free_bytes(folder: Path) -> int | None:
+    try:
+        return shutil.disk_usage(folder).free
+    except OSError:
+        return None
+
+
+@dataclass
+class _Segment:
+    deck_id: str
+    stamp: object
+    file: sf.SoundFile
+    path: Path
+    start_frame: int
+    letter: str
+    title: str
+    artist: str
+    frames: int = 0
+    sound_frames: int = 0
+    quiet_frames: int = 0           # the silent run at the end
+
+
+class StemWriter:
+    """Turns the per-block messages into files. `describe(deck_id) -> (letter, title, artist)` names a file
+    when it opens; `now_free` is the free-space check (replaceable in tests)."""
+
+    def __init__(self, folder: Path, samplerate: int, describe: Callable[[str], tuple[str, str, str]],
+                 free: Callable[[Path], int | None] = free_bytes):
+        self.folder = Path(folder)
+        self.samplerate = samplerate
+        self.describe = describe
+        self._free = free
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.segments: dict[str, _Segment] = {}
+        self.entries: list[dict] = []           # one per file, in the order they started
+        self.error: str | None = None
+        self.stopped_for_space = False
+        self._count = 0
+        self._last_disk_check = 0.0
+
+    # -- one audio block: `blocks` maps deck id -> (track stamp, samples or None for silence) --
+    def handle(self, clock_frames: int, num_frames: int, blocks: dict[str, tuple[object, np.ndarray | None]]):
+        if self.stopped_for_space or self.error:
+            return
+        try:
+            for deck_id, (stamp, samples) in blocks.items():
+                self._deck(deck_id, stamp, samples, clock_frames, num_frames)
+            if clock_frames / self.samplerate - self._last_disk_check >= DISK_CHECK_SEC and self.segments:
+                self._last_disk_check = clock_frames / self.samplerate
+                self._check_space()
+        except Exception as exc:  # noqa: BLE001 - the stems must never disturb the master recording
+            logger.exception("stem recording failed")
+            self.error = str(exc)
+            self.finish()
+
+    def _deck(self, deck_id, stamp, samples, clock, n):
+        seg = self.segments.get(deck_id)
+        if seg is not None and (stamp is None or seg.stamp != stamp):
+            self._close(seg)
+            seg = None
+        if stamp is None:
+            return
+        if seg is None:
+            if samples is None:
+                return
+            seg = self._open(deck_id, stamp, clock)
+        if samples is None:
+            seg.file.write(np.zeros((n, 2), dtype=np.float32))
+            seg.quiet_frames += n
+            seg.frames += n
+            if seg.quiet_frames >= SILENCE_CLOSE_SEC * self.samplerate:
+                self._close(seg)
+            return
+        seg.file.write(np.clip(np.nan_to_num(samples), -1.0, 1.0))
+        seg.quiet_frames = 0
+        seg.frames += n
+        seg.sound_frames += n
+
+    def _open(self, deck_id, stamp, clock) -> _Segment:
+        letter, title, artist = self.describe(deck_id)
+        self._count += 1
+        start = clock / self.samplerate
+        name = f"{self._count:02d}_{clock_text(start)}_{clean_name(letter, 4)}_{clean_name(title)}.wav"
+        path = self.folder / name
+        file = sf.SoundFile(str(path), mode="w", samplerate=self.samplerate, channels=2, subtype=SUBTYPE)
+        seg = _Segment(deck_id, stamp, file, path, clock, letter, title, artist)
+        self.segments[deck_id] = seg
+        self.entries.append(self._entry(seg, open_=True))
+        self._write_positions()
+        return seg
+
+    def _entry(self, seg: _Segment, open_: bool = False) -> dict:
+        sound = seg.sound_frames / self.samplerate
+        return {"file": seg.path.name, "deck": seg.letter, "title": seg.title, "artist": seg.artist,
+                "start_sec": round(seg.start_frame / self.samplerate, 3),
+                "duration_sec": round(seg.frames / self.samplerate, 3),
+                "sound_sec": round(sound, 3), "in_setlist": sound >= COUNTED_SEC, "open": open_}
+
+    def _close(self, seg: _Segment):
+        self.segments.pop(seg.deck_id, None)
+        try:
+            seg.file.close()
+        except Exception as exc:  # noqa: BLE001
+            self.error = str(exc)
+        for i, entry in enumerate(self.entries):
+            if entry["file"] == seg.path.name:
+                self.entries[i] = self._entry(seg)
+        self._write_positions()
+
+    def _check_space(self):
+        free = self._free(self.folder)
+        if free is not None and free < MIN_FREE_BYTES:
+            self.stopped_for_space = True
+            self.finish()
+
+    def finish(self):
+        for seg in tuple(self.segments.values()):
+            self._close(seg)
+        self._write_positions()
+
+    def _write_positions(self):
+        data = {"samplerate": self.samplerate, "tracks": self.entries,
+                "note": "start_sec is the position in the master recording; a file laid at start_sec on its "
+                        "own track in a DAW plays as it did in the mix."}
+        tmp = self.folder / "positions.json.tmp"
+        try:
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.folder / "positions.json")
+        except OSError as exc:
+            logger.warning("positions.json not written: %s", exc)
+
+
+class StemRecorder:
+    """The audio thread's side: push() once per mixer block, never blocks."""
+
+    def __init__(self, folder: Path, samplerate: int, describe: Callable[[str], tuple[str, str, str]]):
+        self.writer = StemWriter(folder, samplerate, describe)
+        self.queue: "queue.Queue[tuple | None]" = queue.Queue(maxsize=QUEUE_MAXSIZE)
+        self.dropped_blocks = 0
+        self._clock = 0
+        self._stop = threading.Event()
+        self.closed = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="stem-writer")
+        self._thread.start()
+
+    @property
+    def folder(self) -> Path:
+        return self.writer.folder
+
+    @property
+    def problem(self) -> str | None:
+        """Why the stem files stopped ("space" / an error text), or None while all is well."""
+        if self.writer.stopped_for_space:
+            return "space"
+        return self.writer.error
+
+    def push(self, num_frames: int, blocks: dict[str, tuple[object, np.ndarray | None]]):
+        clock = self._clock
+        self._clock += num_frames
+        try:
+            self.queue.put_nowait((clock, num_frames, blocks))
+        except queue.Full:
+            self.dropped_blocks += 1
+
+    def _loop(self):
+        try:
+            while True:
+                try:
+                    item = self.queue.get(timeout=0.1)
+                except queue.Empty:
+                    if self._stop.is_set():
+                        break
+                    continue
+                if item is None:
+                    break
+                self.writer.handle(*item)
+        finally:
+            try:
+                self.writer.finish()
+            finally:
+                self.closed.set()
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self.queue.put_nowait(None)
+        except queue.Full:
+            pass
+        self.closed.wait(STOP_WAIT_SEC)
+
+    def wait_closed(self, timeout: float | None = None) -> bool:
+        return self.closed.wait(timeout)

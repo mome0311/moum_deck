@@ -1401,6 +1401,7 @@ class MainWindow(QMainWindow):
                 self._warn(tr("Recording"), tr("Could not write {path}:\n{exc}", path=path, exc=exc2))
                 return
         self.header.set_recording("0:00")
+        self._start_deck_files(Path(path))
         self._start_mix_video(Path(path))
         if self._mix_video is not None:
             self.notify(tr("Recording audio and video to {path}", path=path), "info")
@@ -1408,6 +1409,31 @@ class MainWindow(QMainWindow):
             self.notify(tr("Recording audio only (video is off in Rec settings): {path}", path=path), "info")
         else:                                  # the video could not start: the warning has said why
             self.notify(tr("Recording to {path}", path=path), "info")
+
+    def _deck_file_names(self, deck_id: str) -> tuple[str, str, str]:
+        """(letter, title, artist) of the track on a deck, for the name of its file (read by the stem writer)."""
+        info = self._loaded_info.get(deck_id)
+        if info is None:
+            return theme.DECK_LETTERS.get(deck_id, deck_id), "", ""
+        return info.letter, info.title, info.artist
+
+    def _start_deck_files(self, wav_path: Path):
+        """With Settings > Recording > separate deck files on: one WAV per track and deck next to the recording."""
+        if not self.settings.export_deck_files:
+            return
+        from ..audio import stems
+
+        folder = wav_path.with_name(wav_path.stem + " (decks)")
+        try:
+            free = stems.free_bytes(wav_path.parent)
+            self.audio_engine.start_stems(folder, self._deck_file_names)
+        except (OSError, RuntimeError) as exc:      # the master recording goes on without them
+            self._warn(tr("Recording"), tr("Could not start the separate deck files:\n{exc}", exc=exc))
+            return
+        if free is not None and free < stems.WARN_FREE_BYTES:
+            self.notify(tr("Only {gb:.1f} GB of disk space is left; the deck files may not fit a long set.",
+                           gb=free / 1024 ** 3), "warn")
+        self._deck_files_warned = False
 
     # ---- partner PC: a second moum deck on the same network (gear menu > Partner PC...) ------
     def _partner_display_name(self) -> str:
@@ -1963,7 +1989,10 @@ class MainWindow(QMainWindow):
         """announce=False (closing the app): no note is shown."""
         recorder = self.audio_engine.recorder
         elapsed = recorder.elapsed_sec
+        deck_files = self.audio_engine.stems
         path = self.audio_engine.stop_recording()
+        if deck_files is not None:
+            self.notify(tr("Deck files saved: {path}", path=deck_files.folder), "done")
         self.header.set_recording(None)
         video, self._mix_video = self._mix_video, None
         if path:
@@ -2017,6 +2046,12 @@ class MainWindow(QMainWindow):
                 logger.exception("mix video tick failed")
             if self._mix_video.error:
                 self.notify(tr("Mix video stopped: {msg}", msg=self._mix_video.error), "warn")
+        stems_now = self.audio_engine.stems
+        if stems_now is not None and stems_now.problem and not getattr(self, "_deck_files_warned", False):
+            self._deck_files_warned = True
+            self.notify(tr("The separate deck files stopped: the disk is nearly full. The recording goes on.")
+                        if stems_now.problem == "space" else
+                        tr("The separate deck files stopped: {msg}. The recording goes on.", msg=stems_now.problem), "warn")
         problems = []
         if recorder.dropped_blocks:
             problems.append(tr("dropped {n} blocks", n=recorder.dropped_blocks))

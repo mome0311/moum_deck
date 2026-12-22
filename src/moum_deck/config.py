@@ -254,6 +254,9 @@ class AppSettings:
     # Folder "● Rec" saves the master recording to (Settings > Recording). Empty = the
     # default, default_recording_dir(): <Music>/moum deck recordings.
     recording_dir: str = ""
+    # Also save each deck's track as its own WAV beside the recording (audio/stems.py), for laying
+    # the mix out in a DAW. Off by default: it uses disk space on top of the master recording.
+    export_deck_files: bool = False
     # Mix video (video/options.py, Edit > Mix video...): what the video recorded with ● Rec shows.
     mix_video: MixVideoOptions = field(default_factory=MixVideoOptions)
     # Pad colour scheme (pad_colors.py, Settings > Appearance): mode ("hotcue" | "loop" |
@@ -346,6 +349,7 @@ class AppSettings:
                 or data.get("custom_hid_mappings") or data.get("library_folders"))),
             original_cleanup_asked=bool(data.get("original_cleanup_asked", False)),
             recording_dir=_as_str(data.get("recording_dir")),
+            export_deck_files=bool(data.get("export_deck_files", False)),
             mix_video=MixVideoOptions.from_dict(data.get("mix_video")),
             pad_colors=pad_colors.sanitize(data.get("pad_colors")),
             hotcue_per_cue_colors=bool(data.get("hotcue_per_cue_colors", False)),
@@ -411,6 +415,7 @@ class AppSettings:
             "onboarding_done": self.onboarding_done,
             "original_cleanup_asked": bool(self.original_cleanup_asked),
             "recording_dir": self.recording_dir,
+            "export_deck_files": bool(self.export_deck_files),
             "mix_video": self.mix_video.to_dict(),
             "pad_colors": pad_colors.sanitize(self.pad_colors),
             "hotcue_per_cue_colors": bool(self.hotcue_per_cue_colors),

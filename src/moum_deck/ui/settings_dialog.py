@@ -564,11 +564,27 @@ class SettingsPage(QWidget):
                               "recorded; the headphone cue is not."), 14, 500, theme.MUTE)
         rec_note.setWordWrap(True)
         rl.addWidget(rec_note)
+        self.deck_files_segment = Segment(
+            [("on", tr("On")), ("off", tr("Off"))], current="on" if s.export_deck_files else "off",
+            groove=theme.WELL, item_height=30, px=14, pad=4, item_pad=22)
+        self.deck_files_segment.changed.connect(self._set_deck_files)
+        rl.addLayout(hbox(label(tr("Also save each deck's tracks as separate files"), 15, 600), None,
+                          self.deck_files_segment, spacing=12))
+        deck_note = label(tr("For laying the mix out in a DAW such as Ableton Live. Next to the recording, a folder "
+                             "\"(decks)\" gets one WAV per track and deck, in the sound that went into the master "
+                             "(fader and crossfader included), with its start position in the name and in "
+                             "positions.json. Uses about 1 GB per hour per deck. The partner PC's decks are not "
+                             "included."), 14, 500, theme.MUTE)
+        deck_note.setWordWrap(True)
+        rl.addWidget(deck_note)
         grid.addWidget(rec, 3, 0, 1, 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         grid.setRowStretch(4, 1)
         _StackWhenNarrow(page, grid)
+
+    def _set_deck_files(self, key: str):
+        self.settings.export_deck_files = key == "on"
 
     def _set_recording_dir(self, folder: str):
         self.settings.recording_dir = folder

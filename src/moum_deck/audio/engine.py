@@ -28,6 +28,7 @@ from .deck import Deck, next_stamp
 from .decode import ENGINE_SAMPLERATE
 from .dsp import LIMITER_CEILING, DeckChain, LevelMeter, SweepFilter, ThreeBandEQ
 from .recorder import Recorder
+from .stems import StemRecorder
 
 DEFAULT_BLOCK_SIZE = 512
 CLOSE_RECORDING_WAIT_SEC = 60.0  # closing the app: how long to let a slow disk finish a recording
@@ -211,6 +212,7 @@ class Mixer:
         self.remote_channels: dict[str, ChannelStrip] = {}    # replaced as a whole, never changed (the audio thread reads it)
         self.deck_blocks: dict[int, np.ndarray] = {}          # the latest block of each of our decks (pre-fader), by number
         self.deck_live: dict[int, bool] = {}
+        self.stem_sink = None                  # audio/stems.py StemRecorder.push, set while stems are recorded
         self.master_gain = 0.85
         self.limiter_enabled = True
         self.master_meter = LevelMeter()
@@ -430,13 +432,20 @@ class Mixer:
 
         acc.fill(0.0)
         main_pair = self._main_pair() if remote_channels else None
+        stem_sink = self.stem_sink
+        stems: dict = {}
         for deck_id, ch in channels.items():
+            local = deck_id in self.decks
+            if stem_sink is not None and local:      # what this deck puts into the master (see audio/stems.py)
+                stems[deck_id] = (ch.deck.load_stamp if ch.deck.track is not None else None, None)
             if not live[deck_id]:
                 continue
-            position = self.crossfader_positions.get(ch.pair_id if deck_id in self.decks else main_pair, 0.0)
+            position = self.crossfader_positions.get(ch.pair_id if local else main_pair, 0.0)
             gain = ch.volume * crossfader_gain(position, ch.xfader_assign, self.crossfader_curve)
             if gain == 0.0:
                 continue
+            if stem_sink is not None and local:
+                stems[deck_id] = (stems[deck_id][0], deck_blocks[deck_id] * np.float32(gain * self.master_gain))
             if gain == 1.0:
                 acc += deck_blocks[deck_id]
             else:
@@ -450,6 +459,8 @@ class Mixer:
         else:
             np.multiply(acc, self.master_gain, out=master)
         self.master_meter.update(master, self.samplerate)
+        if stem_sink is not None:
+            stem_sink(num_frames, stems)
 
         cue_outputs: dict[str, np.ndarray] = {}
         # snapshot: controllers register buses from other threads while this runs
@@ -645,6 +656,8 @@ class AudioEngine:
         self._primary_controller_id: str | None = None
         self._lock = threading.Lock()
         self.recorder = Recorder()
+        self.stems = None                     # audio/stems.py: StemRecorder while "deck files" are being recorded
+        self._stems_done: list = []
         self.partner_audio = None             # partner/audio.py: PartnerAudio (sends this PC's master to the partner)
         self.monitor_errors: dict[str, str] = {}
         self._stream_channels: dict[str, int] = {}   # controller_id -> channels its main stream opened with
@@ -659,7 +672,23 @@ class AudioEngine:
         self.recorder.start(path, self.samplerate)
 
     def stop_recording(self):
+        self.stop_stems()
         return self.recorder.stop()
+
+    def start_stems(self, folder, describe):
+        """Also record every deck's track as its own file into `folder` (audio/stems.py). Started together
+        with start_recording(), so the positions in the files are positions in that recording."""
+        self.stop_stems()
+        self.stems = StemRecorder(folder, self.samplerate, describe)
+        self.mixer.stem_sink = self.stems.push
+
+    def stop_stems(self):
+        stems, self.stems = self.stems, None
+        self.mixer.stem_sink = None
+        if stems is not None:
+            stems.stop()
+            self._stems_done.append(stems)
+        return stems
 
     def on_master_block(self, master: np.ndarray):
         """Called once per engine tick with the just-computed master bus block (never
@@ -918,6 +947,9 @@ class AudioEngine:
         return self._guarded(callback)
 
     def close(self):
+        self.stop_stems()
+        for done in self._stems_done:
+            done.wait_closed(CLOSE_RECORDING_WAIT_SEC)
         if self.recorder.is_recording:
             self.recorder.stop()
         # the app is about to end, and the writer is a daemon thread: let a slow disk finish the
