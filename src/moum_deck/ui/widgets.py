@@ -447,8 +447,9 @@ class Fader(QWidget):
     valueChanged = Signal(float)
 
     def __init__(self, orientation=Qt.Vertical, value: float = 0.0, groove_w: int = 12,
-                 cap: tuple[int, int] = (32, 16), center_line: bool = False, parent=None):
+                 cap: tuple[int, int] = (32, 16), center_line: bool = False, parent=None, ticks: bool = False):
         super().__init__(parent)
+        self.ticks = ticks            # a scale of 11 marks beside the groove (vertical faders only)
         self.orientation = orientation
         self._value = value
         self.groove_w = groove_w
@@ -499,6 +500,14 @@ class Fader(QWidget):
         g = self.groove_w
         if self.orientation == Qt.Vertical:
             p.drawRoundedRect(QRectF((w - g) / 2, 0, g, h), g / 2, g / 2)
+            if self.ticks:
+                a, b = self._track()
+                p.setBrush(_qc(theme.GROOVE))
+                gx = (w - g) / 2 - 3
+                for i in range(11):
+                    n = 8.0 if i % 5 == 0 else 4.0
+                    if gx - n >= 0:
+                        p.drawRect(QRectF(gx - n, a + i * (b - a) / 10 - 0.75, n, 1.5))
             if self.center_line:
                 p.setBrush(_qc(theme.GROOVE))
                 p.drawRect(QRectF((w - 18) / 2, h / 2 - 1, 18, 2))

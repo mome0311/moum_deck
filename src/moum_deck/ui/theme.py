@@ -44,6 +44,10 @@ LIGHT = {
     "WAVE_LOW": "#26344d",      # kick / bass: ink navy, the widest layer at the back
     "WAVE_MID": "#cf7449",      # vocals / snares / synths: terracotta, in front of the low body
     "WAVE_HIGH": "#f7eadb",     # hi-hats / air: unbleached cream core, in front
+    "EQ_HI": "#1f5fe0",         # mixer knob rings: HI / MID / LOW / FILTER each have a colour
+    "EQ_MID": "#168a55",
+    "EQ_LOW": "#cc5410",
+    "EQ_FILTER": "#a67c00",
 }
 DARK = {
     "GROUND": "#171410",
@@ -70,6 +74,10 @@ DARK = {
     "WAVE_LOW": "#3f68b8",
     "WAVE_MID": "#e0885a",
     "WAVE_HIGH": "#efe0cc",
+    "EQ_HI": "#7fb2ff",         # mixer knob rings: HI / MID / LOW / FILTER each have a colour
+    "EQ_MID": "#8fe0a8",
+    "EQ_LOW": "#ff9d5c",
+    "EQ_FILTER": "#f2c300",
 }
 # cue colours stay vivid; only the last ("black") one follows the ink
 LIGHT_CUE = ["#ff6a1a", "#2f6bff", "#f2c300", "#e8453c", "#2bb673", "#8a5cf6", "#141312", "#ff9ec2"]

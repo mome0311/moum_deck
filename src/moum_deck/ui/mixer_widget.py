@@ -1,12 +1,13 @@
-"""Mixer, v4 (`MixerV4.dc.html`): per-channel GAIN/HI/MID/LOW/FILTER knobs (label left,
-28px knob right), CUE pill, meter + channel fader; MASTER column with L/R meters, master
+"""Mixer, v4 (`MixerV4.dc.html`), channel strips in the "EQ first" form: GAIN and FILTER small on top,
+HI / MID / LOW large below them with the meter and a ticked channel fader beside, every knob named
+above it and ringed in its band's colour, CUE at the bottom; MASTER column with L/R meters, master
 knob, LIMITER pill, output name and one PHONES block per controller; crossfader with a
 Smooth / Linear / Sharp curve segment (F-02, F-03, F-04, F-12, F-13, F-17)."""
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter
-from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 
 from . import theme
 from .i18n import tip, tr
@@ -33,11 +34,11 @@ class ChannelStripWidget(QWidget):
         self.letter_label = self.badge
         self.gain_readout = label(tr("AUTO ±0.0 dB"), 10, 600, theme.MUTE)
 
-        self.gain_knob = Knob(0.5)
-        self.high_knob = Knob(0.5)
-        self.mid_knob = Knob(0.5)
-        self.low_knob = Knob(0.5)
-        self.filter_knob = Knob(0.5)
+        self.gain_knob = Knob(0.5, ring_color=theme.INK)
+        self.high_knob = Knob(0.5, ring_color=theme.EQ_HI)
+        self.mid_knob = Knob(0.5, ring_color=theme.EQ_MID)
+        self.low_knob = Knob(0.5, ring_color=theme.EQ_LOW)
+        self.filter_knob = Knob(0.5, ring_color=theme.EQ_FILTER)
         self.gain_knob.valueChanged.connect(self.gain_changed)
         self.high_knob.valueChanged.connect(lambda v: self.eq_high_changed.emit(v * 2 - 1))
         self.mid_knob.valueChanged.connect(lambda v: self.eq_mid_changed.emit(v * 2 - 1))
@@ -54,18 +55,22 @@ class ChannelStripWidget(QWidget):
             tip(self.xf_button, tr("Crossfader: not assigned (–), A side or B side. Click to change."))
 
         self.meter = Meter(6)
-        self.volume = Fader(Qt.Vertical, 0.8, groove_w=12, cap=(32, 16))
+        self.volume = Fader(Qt.Vertical, 0.8, groove_w=12, cap=(32, 16), ticks=True)
         self.volume.valueChanged.connect(self.volume_changed)
 
-        self.knob_labels = [label(text, 10, 700, theme.MUTE)
-                            for text in (tr("GAIN"), tr("HI"), tr("MID"), tr("LOW"), tr("FILTER"))]
+        self.knob_labels = [label(text, 10, 700, color)
+                            for text, color in ((tr("GAIN"), theme.INK), (tr("HI"), theme.EQ_HI), (tr("MID"), theme.EQ_MID),
+                                                (tr("LOW"), theme.EQ_LOW), (tr("FILTER"), theme.EQ_FILTER))]
         self.knobs = [self.gain_knob, self.high_knob, self.mid_knob, self.low_knob, self.filter_knob]
         self._stash = QWidget(self)
         self._stash.hide()
         self._body: QWidget | None = None
-        self._stacked: bool | None = None
+        self._compact = False
+        self._tight = False
+        self._stack_level: int | None = None
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
+        self._compact = None            # so set_compact(False) below builds the first body
         self.set_compact(False)
 
     def _cycle_xf(self):
@@ -80,142 +85,151 @@ class ChannelStripWidget(QWidget):
         self.xf_button.set_active(state != "thru")
 
     def set_tight(self, tight: bool):
-        """Short mixer (4 decks on 1366x768 screens): closer knob rows, so the channel fader
-        keeps its travel."""
-        if self._body is not None and self._body.layout() is not None and not self._stacked:
-            self._body.layout().setSpacing(3 if tight else 8)
+        """Short mixer (4 decks on 1366x768 screens): closer rows, so the channel fader keeps its travel."""
+        if self._tight != tight:
+            self._tight = tight
+            if self._body is not None:
+                lay = self._body.layout()
+                lay.setSpacing(3 if tight else 6)
+                pad = 4
+                lay.setContentsMargins(pad, 3 if tight else 6, pad, 3 if tight else 6)
+            self._stack_level = None
+            self._apply_stack_level()
+
+    def paintEvent(self, event):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(theme.PAPER))
+        p.drawRoundedRect(QRectF(self.rect()), 14, 14)
+        p.end()
 
     def set_compact(self, compact: bool):
-        """2 decks: label *under* each knob, so a strip is only as wide as its knob and
-        the whole mixer can be narrower (more room for the decks). 4 decks: label beside a
-        smaller knob, so four strips fit the tile's height."""
-        stacked = not compact
-        size = 24 if compact else 26
-        for k in self.knobs:
-            k.setFixedSize(size, size)
-        if stacked == self._stacked:
+        """Both sizes share one layout: the channel letter on top; GAIN and FILTER small in a row of
+        their own; HI / MID / LOW (what a DJ reaches for every track) large in a column with the
+        meter and the channel fader beside it; CUE at the bottom. Every knob's name sits above it.
+        `compact` (4 decks) only changes the sizes."""
+        if compact == self._compact and self._body is not None:
             return
-        self._stacked = stacked
+        self._compact = compact
+        self.volume.cap = self.FADER_CAP_COMPACT if compact else self.FADER_CAP_WIDE
+        self.volume.groove_w = 10 if compact else 12
+        self.meter.setFixedWidth(5 if compact else 6)
+        self.volume.setMinimumSize(self.volume.cap[0] + 2, 60)
         for w in [self.badge, self.gain_readout, *self.knob_labels, *self.knobs, self.pfl_button,
                   self.meter, self.volume, *([self.xf_button] if self.xf_button else [])]:
             w.setParent(self._stash)
         body = QWidget(self)
         lay = QVBoxLayout(body)
-        lay.setContentsMargins(0, 0, 0, 0)
-        if stacked:
-            # Narrow strip: knobs (label under each) in one column, meter + channel fader
-            # beside them at full column height, CUE pill across the bottom.
-            lay.setSpacing(6)
-            self.gain_readout.setFont(theme.font(9, 600))
-            self.gain_readout.setAlignment(Qt.AlignHCenter)
-            top = QHBoxLayout()
-            top.setContentsMargins(0, 0, 0, 0)
-            top.addStretch(1)
-            top.addWidget(self.badge)
-            top.addStretch(1)
-            lay.addLayout(top)
-            lay.addWidget(self.gain_readout)
-            knobs_col = QVBoxLayout()
-            knobs_col.setSpacing(4)
-            self._cells = []
-            for lbl, knob in zip(self.knob_labels, self.knobs):
-                lbl.setFont(theme.font(9, 700))
-                cell = QVBoxLayout()
-                cell.setSpacing(1)
-                cell.addWidget(knob, 0, Qt.AlignHCenter)
-                cell.addWidget(lbl, 0, Qt.AlignHCenter)
-                knobs_col.addLayout(cell)
-                knobs_col.addStretch(1)
-                self._cells.append(cell)
-            self._knobs_col, self._badge_top, self._stack_lay = knobs_col, top, lay
-            middle = QHBoxLayout()
-            middle.setSpacing(8)
-            middle.addStretch(1)
-            middle.addLayout(knobs_col)
-            middle.addWidget(self.meter)
-            middle.addWidget(self.volume)
-            middle.addStretch(1)
-            lay.addLayout(middle, 1)
-            bottom = QHBoxLayout()
-            bottom.setContentsMargins(0, 0, 0, 0)
-            bottom.setSpacing(4)
-            bottom.addWidget(self.pfl_button, 1)
-            if self.xf_button is not None:
-                bottom.addWidget(self.xf_button, 1)
-            self._badge_bottom = bottom
-            lay.addLayout(bottom)
-            if self._body is not None:
-                self.layout().removeWidget(self._body)
-                dispose(self._body)
-            self.gain_readout.setVisible(True)
-            self.layout().addWidget(body)
-            body.show()
-            self._body = body
-            self._stack_level = None
-            self._apply_stack_level()
-            return
-        else:
-            lay.setSpacing(8)
-            self.gain_readout.setFont(theme.font(10, 600))
-            lay.addLayout(hbox(self.badge, self.gain_readout, None, spacing=8))
-            for lbl, knob in zip(self.knob_labels, self.knobs):
-                lbl.setFont(theme.font(10, 700))
-                lay.addLayout(hbox(lbl, None, knob, spacing=4))
-        self.gain_readout.setVisible(stacked)
+        pad = 4
+        lay.setContentsMargins(pad, 6, pad, 6)
+        lay.setSpacing(3 if self._tight else 6)
+        lay.setAlignment(Qt.AlignTop)
+        self.gain_readout.setFont(theme.font(9, 600))
+        self.gain_readout.setAlignment(Qt.AlignHCenter)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addStretch(1)
+        top.addWidget(self.badge)
+        top.addStretch(1)
+        lay.addLayout(top)
+        lay.addWidget(self.gain_readout)
+
+        def cell(i: int) -> QVBoxLayout:
+            c = QVBoxLayout()
+            c.setSpacing(2)
+            c.setContentsMargins(0, 0, 0, 0)
+            c.addWidget(self.knob_labels[i], 0, Qt.AlignHCenter)
+            c.addWidget(self.knobs[i], 0, Qt.AlignHCenter)
+            return c
+
+        gain_i, hi_i, mid_i, low_i, filt_i = range(5)
+        trim = QHBoxLayout()
+        trim.setContentsMargins(0, 0, 0, 2)
+        trim.setSpacing(2)
+        trim.addLayout(cell(gain_i), 1)
+        trim.addLayout(cell(filt_i), 1)
+        lay.addLayout(trim)
+        rule = QFrame()
+        rule.setFixedHeight(1)
+        rule.setStyleSheet(f"background:{theme.RAISED}; border:none;")
+        lay.addWidget(rule)
+        middle = QHBoxLayout()
+        middle.setSpacing(3 if compact else 4)
+        eq = QVBoxLayout()
+        eq.setSpacing(0)
+        for n, i in enumerate((hi_i, mid_i, low_i)):
+            if n:
+                eq.addStretch(1)
+            eq.addLayout(cell(i))
+        middle.addLayout(eq)
+        middle.addWidget(self.meter)
+        middle.addWidget(self.volume)
+        lay.addLayout(middle, 1)
+        bottom = QHBoxLayout()
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(4)
+        bottom.addWidget(self.pfl_button, 1)
         if self.xf_button is not None:
-            lay.addLayout(hbox(self.pfl_button, self.xf_button, spacing=4))
-        else:
-            lay.addWidget(self.pfl_button)
-        fader_row = QHBoxLayout()
-        fader_row.setSpacing(8)
-        fader_row.addStretch(1)
-        fader_row.addWidget(self.meter)
-        fader_row.addWidget(self.volume)
-        fader_row.addStretch(1)
-        lay.addLayout(fader_row, 1)
+            bottom.addWidget(self.xf_button, 1)
+        lay.addLayout(bottom)
+        self._badge_top, self._badge_bottom, self._stack_lay = top, bottom, lay
         if self._body is not None:
             self.layout().removeWidget(self._body)
             dispose(self._body)
         self.layout().addWidget(body)
         body.show()
         self._body = body
+        self._stack_level = None
+        self._apply_stack_level()
 
-    # 2 decks (knob names under the knobs): at or above ROOMY the strip has its full-size look;
-    # down to SHORT the names stay (smaller knobs and type, the deck letter moves beside CUE,
-    # the AUTO gain read-out gives way); only below SHORT do the names drop out.
-    STACK_ROOMY = 300
-    STACK_SHORT = 196
+    # Sizes by how much height the strip has: (HI/MID/LOW knob, GAIN/FILTER knob, name px, AUTO read-out,
+    # names shown, deck letter on top). The first one whose layout fits is used.
+    LEVELS_WIDE = ((42, 32, 11, True, True, True), (42, 32, 11, False, True, True), (38, 28, 10, False, True, True),
+                   (36, 26, 10, False, True, False), (32, 24, 9, False, True, False), (28, 22, 9, False, True, False),
+                   (28, 22, 9, False, False, False))
+    LEVELS_COMPACT = ((34, 28, 10, False, True, True), (30, 24, 9, False, True, True),
+                      (28, 22, 9, False, True, False), (24, 20, 9, False, False, False))
+    FADER_CAP_WIDE, FADER_CAP_COMPACT = (24, 16), (18, 16)
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
-        if self._stacked:
-            self._apply_stack_level()
+        self._apply_stack_level()
 
     def _apply_stack_level(self):
-        h = self.height()   # this strip's own height (not the mixer's)
-        level = "roomy" if h >= self.STACK_ROOMY else ("short" if h >= self.STACK_SHORT else "tiny")
-        if level == self._stack_level:
+        if self._body is None:
             return
-        self._stack_level = level
-        roomy = level == "roomy"
-        if roomy:
+        levels = self.LEVELS_COMPACT if self._compact else self.LEVELS_WIDE
+        lay = self._body.layout()
+        chosen = len(levels) - 1
+        for i, level in enumerate(levels):
+            self._set_level(level)
+            lay.invalidate()
+            lay.activate()
+            if lay.minimumSize().height() <= self.height() or self.height() <= 0:
+                chosen = i
+                break
+        else:
+            self._set_level(levels[-1])
+        if chosen != self._stack_level:
+            self._stack_level = chosen
+            self.updateGeometry()
+
+    def _set_level(self, level):
+        eq, trim, px, readout, names, letter_top = level
+        for i, k in enumerate(self.knobs):
+            k.setFixedSize(*(((eq if i in (1, 2, 3) else trim),) * 2))
+        for lbl in self.knob_labels:
+            lbl.setFont(theme.font(px, 700))
+            lbl.setVisible(names)
+        self.gain_readout.setVisible(readout and not self._compact)
+        if letter_top:
             if self._badge_bottom.indexOf(self.badge) >= 0:
                 self._badge_bottom.removeWidget(self.badge)
                 self._badge_top.insertWidget(1, self.badge)
         elif self._badge_top.indexOf(self.badge) >= 0:
             self._badge_top.removeWidget(self.badge)
             self._badge_bottom.insertWidget(0, self.badge)
-        self.gain_readout.setVisible(roomy)
-        self._stack_lay.setSpacing(6 if roomy else 4)
-        self._knobs_col.setSpacing(4 if roomy else 0)
-        size = 26 if roomy else 24
-        for k in self.knobs:
-            k.setFixedSize(size, size)
-        for cell in self._cells:
-            cell.setSpacing(1 if roomy else 0)
-        for lbl in self.knob_labels:
-            lbl.setFont(theme.font(9 if roomy else 8, 700))
-            lbl.setVisible(level != "tiny")
 
     def knob_names_shown(self) -> bool:
         return all(not lbl.isHidden() for lbl in self.knob_labels)
