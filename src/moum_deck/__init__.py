@@ -1,3 +1,3 @@
 """moum deck - dual-controller DJ software (Traktor Kontrol S2 MK3 / Pioneer DDJ-400)."""
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
