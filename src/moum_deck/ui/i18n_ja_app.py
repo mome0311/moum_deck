@@ -79,6 +79,20 @@ JA_MAIN = {
         "ディスクの空きがほとんどないため、デッキごとのファイルを止めました。録音は続きます。",
     "The separate deck files stopped: {msg}. The recording goes on.":
         "デッキごとのファイルを止めました: {msg}。録音は続きます。",
+    "DAW outputs": "DAW 出力",
+    "Every deck on its own channels, to record live in a DAW": "デッキごとに別のチャンネルへ出して、DAW でリアルタイムに録音する",
+    "Send each deck to its own channels": "デッキごとに別のチャンネルへ出す",
+    "Device": "デバイス",
+    "(choose a device)": "(デバイスを選ぶ)",
+    "Channels {a}-{b} (then the next pairs)": "チャンネル {a}-{b} から (以降は次のペア)",
+    "Deck A goes to": "デッキ A の出力先",
+    "What is sent": "送る音",
+    "Pick a device with enough channels: 2 per deck (4 for two decks, 8 for four). A multi-channel audio interface works, and so does a virtual device such as VoiceMeeter Potato (Windows) or BlackHole (Mac). In the DAW, make one track per deck and choose the matching input pair, then record. Decks A, B, C, D take the pairs in that order. As heard: after the fader and crossfader, as in the master. Dry: before GAIN, EQ, FILTER, FX and the fader.":
+        "チャンネル数が足りるデバイスを選んでください。1デッキあたり2チャンネルです (2デッキで4、4デッキで8)。多チャンネルのオーディオインターフェースのほか、VoiceMeeter Potato (Windows) や BlackHole (Mac) などの仮想デバイスも使えます。DAW では、デッキごとにトラックを1つ作って対応する入力ペアを選び、録音します。デッキ A・B・C・D はこの順にペアを使います。「聴こえた音」はマスターと同じくフェーダーとクロスフェーダーの後、「ドライ」は GAIN・EQ・FILTER・FX・フェーダーの前の音です。",
+    "DAW outputs: choose a device first.": "DAW 出力: 先にデバイスを選んでください。",
+    "Could not open the deck outputs on {device}:\n{exc}\n\nThe other outputs are not affected. Pick a device with enough channels (2 per deck).":
+        "{device} でデッキ出力を開けませんでした:\n{exc}\n\nほかの出力には影響しません。チャンネル数が足りるデバイスを選んでください (1デッキあたり2チャンネル)。",
+    "DAW outputs are on: {device}, {n} channels": "DAW 出力を開始しました: {device}、{n} チャンネル",
     "Recording audio only (video is off in Rec settings): {path}":
         "音声のみを録音中 (録画設定で映像がオフです): {path}",
     "dropped {n} blocks": "{n}ブロック欠落",

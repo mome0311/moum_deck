@@ -212,6 +212,8 @@ class Mixer:
         self.remote_channels: dict[str, ChannelStrip] = {}    # replaced as a whole, never changed (the audio thread reads it)
         self.deck_blocks: dict[int, np.ndarray] = {}          # the latest block of each of our decks (pre-fader), by number
         self.deck_live: dict[int, bool] = {}
+        self.deck_out_sink = None              # Engine._write_deck_outputs, set while the deck outputs are open
+        self.deck_out_dry = False
         self.stem_dry = False                  # the deck files hold the sound before GAIN / EQ / FILTER / fader
         self.stem_sink = None                  # audio/stems.py StemRecorder.push, set while stems are recorded
         self.master_gain = 0.85
@@ -459,28 +461,29 @@ class Mixer:
         acc.fill(0.0)
         main_pair = self._main_pair() if remote_channels else None
         stem_sink = self.stem_sink
-        stems: dict = {}
+        out_sink = self.deck_out_sink
+        stamps: dict = {}             # per local deck, only while a deck-file recorder / deck output is on
+        heard: dict = {}              # what the deck puts into the master (after fader, crossfader, master level)
+        dry: dict = {}                # the sound before GAIN / EQ / FILTER / FX / fader
+        on_air: set = set()
+        want_heard = (stem_sink is not None and not self.stem_dry) or (out_sink is not None and not self.deck_out_dry)
+        want_dry = (stem_sink is not None and self.stem_dry) or (out_sink is not None and self.deck_out_dry)
         for deck_id, ch in channels.items():
             local = deck_id in self.decks
-            if stem_sink is not None and local:      # what this deck puts into the master (see audio/stems.py)
-                stamp = ch.deck.load_stamp if ch.deck.track is not None else None
-                dry = ch.deck.dry_block
-                if self.stem_dry and live[deck_id] and dry is not None:
-                    stems[deck_id] = (stamp, dry * np.float32(ch.deck.auto_gain), False)
-                else:
-                    stems[deck_id] = (stamp, None, False)
+            if local and (stem_sink is not None or out_sink is not None):
+                stamps[deck_id] = ch.deck.load_stamp if ch.deck.track is not None else None
+                if want_dry and live[deck_id] and ch.deck.dry_block is not None:
+                    dry[deck_id] = ch.deck.dry_block * np.float32(ch.deck.auto_gain)
             if not live[deck_id]:
                 continue
             position = self.crossfader_positions.get(ch.pair_id if local else main_pair, 0.0)
             gain = ch.volume * crossfader_gain(position, ch.xfader_assign, self.crossfader_curve)
             if gain == 0.0:
                 continue
-            if stem_sink is not None and local:
-                stamp, samples, _ = stems[deck_id]
-                if self.stem_dry:
-                    stems[deck_id] = (stamp, samples, samples is not None)
-                else:
-                    stems[deck_id] = (stamp, deck_blocks[deck_id] * np.float32(gain * self.master_gain), True)
+            if local and stamps:
+                on_air.add(deck_id)
+                if want_heard:
+                    heard[deck_id] = deck_blocks[deck_id] * np.float32(gain * self.master_gain)
             if gain == 1.0:
                 acc += deck_blocks[deck_id]
             else:
@@ -495,7 +498,11 @@ class Mixer:
             np.multiply(acc, self.master_gain, out=master)
         self.master_meter.update(master, self.samplerate)
         if stem_sink is not None:
-            stem_sink(num_frames, stems)
+            source = dry if self.stem_dry else heard
+            stem_sink(num_frames, {d: (st, source.get(d), d in on_air) for d, st in stamps.items()})
+        if out_sink is not None:
+            source = dry if self.deck_out_dry else heard
+            out_sink(num_frames, {d: source.get(d) for d in stamps})
 
         cue_outputs: dict[str, np.ndarray] = {}
         # snapshot: controllers register buses from other threads while this runs
@@ -547,6 +554,18 @@ class OutputDeviceConfig:
     # there - confirmed for the Traktor Kontrol S2 MK3, whose 4-channel device has the
     # rear master on 1/2 and the phones on 3/4), else 1/2.
     monitor_channels: tuple[int, int] | None = None
+
+
+@dataclass
+class DeckOutputConfig:
+    """Every deck on its own stereo pair of one output device, for recording each deck on its own DAW track
+    (Ableton Live etc.). A multi-channel interface, or a multi-channel virtual device such as VoiceMeeter
+    Potato / BlackHole. Deck k (in order) goes to channels first_channel + 2k, +1 (0-based `first_channel`)."""
+    device_name_or_index: object = None
+    hostapi_name: str = ""
+    dry: bool = False                    # the sound before GAIN / EQ / FILTER / FX / fader instead of what was heard
+    first_channel: int = 0
+    buffer_frames: int = DEFAULT_BLOCK_SIZE
 
 
 def status_has_dropout(status) -> bool:  # noqa: ANN001
@@ -691,6 +710,10 @@ class AudioEngine:
         self._primary_controller_id: str | None = None
         self._lock = threading.Lock()
         self.recorder = Recorder()
+        self._deck_out_stream = None          # the deck-output stream (see open_deck_outputs)
+        self._deck_out_rings: dict[str, RingBuffer] = {}
+        self._deck_out_pairs: dict[str, tuple[int, int]] = {}
+        self.deck_out_channels = 0            # channels the deck-output stream was opened with
         self.stems = None                     # audio/stems.py: StemRecorder while "deck files" are being recorded
         self._stems_done: list = []
         self.partner_audio = None             # partner/audio.py: PartnerAudio (sends this PC's master to the partner)
@@ -720,6 +743,83 @@ class AudioEngine:
                                   controls=lambda: self.mixer.control_snapshot(lambda d: describe(d)[0]))
         self.mixer.stem_dry = dry
         self.mixer.stem_sink = self.stems.push
+
+    def deck_output_pairs(self, first_channel: int = 0) -> dict[str, tuple[int, int]]:
+        """Deck id -> its output channel pair (0-based), our decks in order, two channels each."""
+        return {deck_id: (first_channel + 2 * i, first_channel + 2 * i + 1)
+                for i, deck_id in enumerate(sorted(self.mixer.decks, key=lambda d: (len(str(d)), str(d))))}
+
+    def open_deck_outputs(self, cfg: DeckOutputConfig):
+        """Open the deck-output stream (raises when the device cannot take that many channels). Each deck's
+        sound is written to a ring in the engine tick and read by this stream's own callback, so the
+        device may run on its own clock - like the headphone stream. Closed with close_deck_outputs()."""
+        self.close_deck_outputs()
+        pairs = self.deck_output_pairs(cfg.first_channel)
+        need = max((r for _l, r in pairs.values()), default=1) + 1
+        device = resolve_device(cfg.device_name_or_index, cfg.hostapi_name)
+        try:
+            device_max = int(sd.query_devices(device)["max_output_channels"])
+        except Exception:  # noqa: BLE001 - let sd.OutputStream itself raise below
+            device_max = need
+        if device_max < need:
+            raise ValueError(f"this device has {device_max} output channels; {need} are needed for "
+                             f"{len(pairs)} decks (channels {cfg.first_channel + 1}-{need})")
+        rings = {d: RingBuffer(capacity_frames=self.samplerate, target_frames=ring_target_frames(cfg.buffer_frames))
+                 for d in pairs}
+
+        def callback(outdata: np.ndarray, frames: int, time_info, status):  # noqa: ANN001
+            outdata.fill(0)
+            for deck_id, (left, right) in pairs.items():
+                block = rings[deck_id].read(frames)
+                outdata[:, left] = block[:, 0]
+                outdata[:, right] = block[:, 1]
+
+        def open_stream(channels):
+            return sd.OutputStream(samplerate=self.samplerate, blocksize=cfg.buffer_frames, channels=channels,
+                                   device=device, callback=self._guarded(callback))
+        try:
+            stream = open_stream(need)
+        except sd.PortAudioError:
+            if device_max == need:
+                raise
+            stream = open_stream(device_max)         # some host APIs only take the device's full channel count
+            need = device_max
+        for ring in rings.values():
+            ring.clear()
+        try:
+            stream.start()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        self._deck_out_rings, self._deck_out_pairs = rings, pairs
+        self._deck_out_stream = stream
+        self.deck_out_channels = need
+        self.mixer.deck_out_dry = cfg.dry
+        self.mixer.deck_out_sink = self._write_deck_outputs
+
+    def _write_deck_outputs(self, num_frames: int, blocks: dict):
+        """Called by the mixer every tick (the audio thread): a deck with nothing to send writes silence, so
+        every ring advances together and the decks stay aligned."""
+        rings = self._deck_out_rings
+        for deck_id, ring in rings.items():
+            block = blocks.get(deck_id)
+            ring.write(block if block is not None else np.zeros((num_frames, 2), dtype=np.float32))
+
+    def close_deck_outputs(self):
+        self.mixer.deck_out_sink = None
+        stream, self._deck_out_stream = self._deck_out_stream, None
+        self._deck_out_rings = {}
+        self._deck_out_pairs = {}
+        self.deck_out_channels = 0
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:  # noqa: BLE001 - best-effort teardown
+                pass
 
     def stop_stems(self):
         stems, self.stems = self.stems, None
@@ -986,6 +1086,7 @@ class AudioEngine:
         return self._guarded(callback)
 
     def close(self):
+        self.close_deck_outputs()
         self.stop_stems()
         for done in self._stems_done:
             done.wait_closed(CLOSE_RECORDING_WAIT_SEC)

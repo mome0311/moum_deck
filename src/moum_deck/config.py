@@ -158,6 +158,15 @@ def clean_trusted(raw) -> dict:
     return out
 
 
+def _even_channel(value) -> int:
+    """A saved first channel (0-based) as an even number 0..30: the decks take channel pairs."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(30, n)) // 2 * 2
+
+
 def default_recording_dir() -> Path:
     """<the user's Music folder>/moum deck recordings (Windows: %USERPROFILE%\\Music,
     macOS: ~/Music)."""
@@ -259,6 +268,13 @@ class AppSettings:
     export_deck_files: bool = False
     # ...as the sound before GAIN / EQ / FILTER / FX / fader (re-mixable in the DAW) instead of what reached the master
     deck_files_dry: bool = False
+    # Deck outputs (audio/engine.py DeckOutputConfig): every deck on its own channel pair of one device, to be
+    # recorded live in a DAW. Off by default.
+    deck_out_enabled: bool = False
+    deck_out_device: str = ""
+    deck_out_hostapi: str = ""
+    deck_out_dry: bool = False
+    deck_out_first_channel: int = 0          # 0-based, always even (pairs)
     # Mix video (video/options.py, Edit > Mix video...): what the video recorded with ● Rec shows.
     mix_video: MixVideoOptions = field(default_factory=MixVideoOptions)
     # Pad colour scheme (pad_colors.py, Settings > Appearance): mode ("hotcue" | "loop" |
@@ -353,6 +369,11 @@ class AppSettings:
             recording_dir=_as_str(data.get("recording_dir")),
             export_deck_files=bool(data.get("export_deck_files", False)),
             deck_files_dry=bool(data.get("deck_files_dry", False)),
+            deck_out_enabled=bool(data.get("deck_out_enabled", False)),
+            deck_out_device=_as_str(data.get("deck_out_device")),
+            deck_out_hostapi=_as_str(data.get("deck_out_hostapi")),
+            deck_out_dry=bool(data.get("deck_out_dry", False)),
+            deck_out_first_channel=_even_channel(data.get("deck_out_first_channel")),
             mix_video=MixVideoOptions.from_dict(data.get("mix_video")),
             pad_colors=pad_colors.sanitize(data.get("pad_colors")),
             hotcue_per_cue_colors=bool(data.get("hotcue_per_cue_colors", False)),
@@ -420,6 +441,11 @@ class AppSettings:
             "recording_dir": self.recording_dir,
             "export_deck_files": bool(self.export_deck_files),
             "deck_files_dry": bool(self.deck_files_dry),
+            "deck_out_enabled": bool(self.deck_out_enabled),
+            "deck_out_device": self.deck_out_device,
+            "deck_out_hostapi": self.deck_out_hostapi,
+            "deck_out_dry": bool(self.deck_out_dry),
+            "deck_out_first_channel": _even_channel(self.deck_out_first_channel),
             "mix_video": self.mix_video.to_dict(),
             "pad_colors": pad_colors.sanitize(self.pad_colors),
             "hotcue_per_cue_colors": bool(self.hotcue_per_cue_colors),

@@ -282,6 +282,7 @@ class SettingsPage(QWidget):
     source_rescan_requested = Signal(int)  # library source id
     source_remove_requested = Signal(int)
     job_cancel_requested = Signal()
+    deck_out_changed = Signal()             # the deck outputs' settings changed (the window saves and reopens them)
     check_updates_changed = Signal(bool)    # "Check for updates at start-up" on / off (saved by the window)
     check_updates_now_requested = Signal()
 
@@ -585,10 +586,59 @@ class SettingsPage(QWidget):
         deck_note.setWordWrap(True)
         rl.addWidget(deck_note)
         grid.addWidget(rec, 3, 0, 1, 2)
+        grid.addWidget(self._build_deck_out_tile(), 4, 0, 1, 2)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
-        grid.setRowStretch(4, 1)
+        grid.setRowStretch(5, 1)
         _StackWhenNarrow(page, grid)
+
+    def _build_deck_out_tile(self) -> QWidget:
+        """Each deck on its own output channels, to record every deck on its own track of a DAW."""
+        s = self.settings
+        tile = Tile(theme.TILE, 24)
+        dl = QVBoxLayout(tile)
+        dl.setContentsMargins(28, 28, 28, 28)
+        dl.setSpacing(14)
+        dl.addWidget(_tile_heading(tr("DAW outputs"), tr("Every deck on its own channels, to record live in a DAW")))
+        self.deck_out_segment = Segment(
+            [("on", tr("On")), ("off", tr("Off"))], current="on" if s.deck_out_enabled else "off",
+            groove=theme.WELL, item_height=30, px=14, pad=4, item_pad=22)
+        dl.addLayout(hbox(label(tr("Send each deck to its own channels"), 15, 600), None, self.deck_out_segment,
+                          spacing=12))
+        self.deck_out_device = _device_combo(_output_devices(), tr("(choose a device)"),
+                                             s.deck_out_device, s.deck_out_hostapi)
+        dl.addLayout(hbox(label(tr("Device"), 15, 600), self.deck_out_device, spacing=12))
+        self.deck_out_first = QComboBox()
+        for first in range(0, 16, 2):
+            self.deck_out_first.addItem(tr("Channels {a}-{b} (then the next pairs)", a=first + 1, b=first + 2), first)
+        self.deck_out_first.setCurrentIndex(max(0, self.deck_out_first.findData(s.deck_out_first_channel)))
+        dl.addLayout(hbox(label(tr("Deck A goes to"), 15, 600), self.deck_out_first, spacing=12))
+        self.deck_out_kind = Segment(
+            [("mix", tr("As heard")), ("dry", tr("Dry"))], current="dry" if s.deck_out_dry else "mix",
+            groove=theme.WELL, item_height=30, px=14, pad=4, item_pad=22)
+        dl.addLayout(hbox(label(tr("What is sent"), 15, 600), None, self.deck_out_kind, spacing=12))
+        note = label(tr("Pick a device with enough channels: 2 per deck (4 for two decks, 8 for four). A "
+                        "multi-channel audio interface works, and so does a virtual device such as VoiceMeeter "
+                        "Potato (Windows) or BlackHole (Mac). In the DAW, make one track per deck and choose the "
+                        "matching input pair, then record. Decks A, B, C, D take the pairs in that order. "
+                        "As heard: after the fader and crossfader, as in the master. Dry: before GAIN, EQ, FILTER, "
+                        "FX and the fader."), 14, 500, theme.MUTE)
+        note.setWordWrap(True)
+        dl.addWidget(note)
+        self.deck_out_segment.changed.connect(self._deck_out_edited)
+        self.deck_out_kind.changed.connect(self._deck_out_edited)
+        self.deck_out_device.currentIndexChanged.connect(self._deck_out_edited)
+        self.deck_out_first.currentIndexChanged.connect(self._deck_out_edited)
+        return tile
+
+    def _deck_out_edited(self, *_):
+        s = self.settings
+        s.deck_out_enabled = self.deck_out_segment.current() == "on"
+        name, api = self.deck_out_device.currentData() or ("", "")
+        s.deck_out_device, s.deck_out_hostapi = name, api
+        s.deck_out_dry = self.deck_out_kind.current() == "dry"
+        s.deck_out_first_channel = int(self.deck_out_first.currentData() or 0)
+        self.deck_out_changed.emit()
 
     def _set_deck_files(self, key: str):
         self.settings.export_deck_files = key == "on"

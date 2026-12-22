@@ -1346,6 +1346,37 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QApplication
         QApplication.quit()
 
+    def _on_deck_out_changed(self):
+        self.settings.save()
+        self._apply_deck_outputs(warn=True)
+
+    def _apply_deck_outputs(self, warn: bool = False):
+        """(Re)open the deck outputs (Settings > Recording > DAW outputs) as the settings say; a device that
+        cannot be opened is reported and leaves the normal outputs untouched."""
+        from ..audio.engine import DeckOutputConfig
+
+        s = self.settings
+        engine = self.audio_engine
+        engine.close_deck_outputs()
+        if not s.deck_out_enabled:
+            return
+        if not s.deck_out_device:
+            if warn:
+                self.notify(tr("DAW outputs: choose a device first."), "info")
+            return
+        try:
+            engine.open_deck_outputs(DeckOutputConfig(
+                device_name_or_index=s.deck_out_device, hostapi_name=s.deck_out_hostapi, dry=s.deck_out_dry,
+                first_channel=s.deck_out_first_channel))
+        except Exception as exc:  # noqa: BLE001 - the master output is not affected
+            logger.warning("deck outputs could not be opened: %s", exc)
+            self._warn(tr("DAW outputs"), tr("Could not open the deck outputs on {device}:\n{exc}\n\nThe other "
+                                              "outputs are not affected. Pick a device with enough channels "
+                                              "(2 per deck).", device=s.deck_out_device, exc=exc))
+            return
+        self.notify(tr("DAW outputs are on: {device}, {n} channels", device=s.deck_out_device,
+                       n=engine.deck_out_channels), "done")
+
     def _on_check_updates_changed(self, on: bool):
         self.settings.check_updates = bool(on)
         self.settings.save()
@@ -3825,6 +3856,7 @@ class MainWindow(QMainWindow):
             self.settings_page.layout_changed.connect(self._set_ui_layout)
             self.settings_page.theme_chosen.connect(self._set_ui_theme)
             self.settings_page.check_updates_changed.connect(self._on_check_updates_changed)
+            self.settings_page.deck_out_changed.connect(self._on_deck_out_changed)
             self.settings_page.check_updates_now_requested.connect(self.check_for_updates_now)
             self.settings_page.language_chosen.connect(self._set_ui_language)
             self.settings_page.source_rescan_requested.connect(self._on_source_rescan)
@@ -3948,6 +3980,7 @@ class MainWindow(QMainWindow):
                     return False
                 self._warn(tr("Audio output"), tr("Could not open the output device:\n{exc}", exc=exc))
                 return False
+            self._apply_deck_outputs()
             if auto:
                 self._auto_dropouts_seen = self.audio_engine.dropout_count
                 self._auto_policy.reset()
