@@ -65,8 +65,10 @@ JA_MAIN = {
         "音声エラー: {n} ブロックを無音で再生しました ({msg})。詳しくはログにあります。",
     "Recording audio and video to {path}": "音声と映像を録画中: {path}",
     "Also save each deck's tracks as separate files": "デッキごと・曲ごとのファイルも保存する",
-    "For laying the mix out in a DAW such as Ableton Live. Next to the recording, a folder \"(decks)\" gets one WAV per track and deck, in the sound that went into the master (fader and crossfader included), with its start position in the name and in positions.json. Uses about 1.3 GB per hour per deck. The partner PC's decks are not included.":
-        "Ableton Live などの DAW でミックスを組み直すための機能です。録音の隣の「(decks)」フォルダに、曲とデッキごとの WAV を保存します。マスターに入った音（フェーダーとクロスフェーダーを含む）で、開始位置は名前と positions.json に入ります。1デッキあたり1時間で約 1.3 GB 使います。パートナー PC のデッキは含みません。",
+    "For laying the mix out in a DAW such as Ableton Live. Next to the recording, a folder \"(decks)\" gets one WAV per track and deck, in the sound that went into the master (fader and crossfader included), with its start position in the name and in positions.json. Dry: the sound before GAIN, EQ, FILTER, FX and the fader, so the mix can be done again in the DAW. The movements of the controls are saved as automation.csv in both cases. Uses about 1.3 GB per hour per deck. The partner PC's decks are not included.":
+        "Ableton Live などの DAW でミックスを組み直すための機能です。録音の隣の「(decks)」フォルダに、曲とデッキごとの WAV を保存します。開始位置は名前と positions.json に入ります。「聴こえた音」はマスターに入った音（フェーダーとクロスフェーダーを含む）、「ドライ」は GAIN・EQ・FILTER・FX・フェーダーより前の音で、DAW でミックスをやり直せます。つまみやフェーダーの動きは、どちらの場合も automation.csv に保存します。1デッキあたり1時間で約 1.3 GB 使います。パートナー PC のデッキは含みません。",
+    "As heard": "聴こえた音", "Dry": "ドライ",
+    "What the deck files hold": "デッキごとのファイルの中身",
     "Could not start the separate deck files:\n{exc}": "デッキごとのファイルを始められませんでした:\n{exc}",
     "Only {gb:.1f} GB of disk space is left; the deck files may not fit a long set.":
         "ディスクの空きが {gb:.1f} GB しかありません。長いセットではデッキごとのファイルが収まらないかもしれません。",

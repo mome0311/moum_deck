@@ -127,6 +127,7 @@ class Deck:
 
         self._ended = False
         self.last_silent = True               # the last render() was a stopped deck's silence
+        self.dry_block = None                 # the last block as read from the track (tempo / key / loop applied), before GAIN / EQ / FILTER
         # Held by render() and by load()/unload()'s swap of reader/track/grid, so the audio
         # thread never sees a half-loaded deck (decoding happens before load(): the swap
         # itself is a few attribute assignments), and by the scratch / search controls
@@ -935,12 +936,14 @@ class Deck:
         if not reader or (not self.playing and not self.scratching):
             self.meter.decay(num_frames, self.samplerate)      # a stopped deck's meter falls
             self.last_silent = True
+            self.dry_block = None
             return np.zeros((num_frames, 2), dtype=np.float32)
         self.last_silent = False
         if self._nudge_until and time.monotonic() > self._nudge_until:
             self.end_nudge()
 
         raw = self._render_scratch(num_frames) if self.scratching else self._read_with_loop(num_frames)
+        self.dry_block = raw                      # a reference only: read in the same tick by the deck-file recorder
 
         if reader.audible_position >= len(self.track.samples) and not self.loop_active:
             self.playing = False

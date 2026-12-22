@@ -212,6 +212,7 @@ class Mixer:
         self.remote_channels: dict[str, ChannelStrip] = {}    # replaced as a whole, never changed (the audio thread reads it)
         self.deck_blocks: dict[int, np.ndarray] = {}          # the latest block of each of our decks (pre-fader), by number
         self.deck_live: dict[int, bool] = {}
+        self.stem_dry = False                  # the deck files hold the sound before GAIN / EQ / FILTER / fader
         self.stem_sink = None                  # audio/stems.py StemRecorder.push, set while stems are recorded
         self.master_gain = 0.85
         self.limiter_enabled = True
@@ -367,6 +368,31 @@ class Mixer:
         self.cue_buses[controller_id] = bus
         return bus
 
+    def control_snapshot(self, letter) -> dict:
+        """The positions of the mixer controls, {(target, parameter): value}: what automation.csv records.
+        Plain attribute reads, called from the deck-file writer thread."""
+        out: dict = {}
+        for deck_id, deck in tuple(self.decks.items()):
+            ch = self.channels.get(deck_id)
+            if ch is None:
+                continue
+            name = letter(deck_id)
+            out[(name, "volume")] = ch.volume
+            out[(name, "gain")] = deck.trim_gain
+            out[(name, "eq_high")] = deck.eq.high_gain
+            out[(name, "eq_mid")] = deck.eq.mid_gain
+            out[(name, "eq_low")] = deck.eq.low_gain
+            out[(name, "filter")] = deck.filter.position
+            out[(name, "tempo")] = deck.tempo_percent
+            out[(name, "playing")] = int(bool(deck.playing))
+            out[(name, "xfader_side")] = ch.xfader_assign.name
+            out[(name, "xfader_pair")] = ch.pair_id
+        for pair, position in tuple(self.crossfader_positions.items()):
+            out[("crossfader:" + str(pair), "position")] = position
+        out[("master", "gain")] = self.master_gain
+        out[("master", "crossfader_curve")] = self.crossfader_curve.name
+        return out
+
     def tick(self, num_frames: int) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """Render every deck exactly once and compute the master bus plus every
         registered cue bus for this block. Must be called from a single thread.
@@ -437,7 +463,12 @@ class Mixer:
         for deck_id, ch in channels.items():
             local = deck_id in self.decks
             if stem_sink is not None and local:      # what this deck puts into the master (see audio/stems.py)
-                stems[deck_id] = (ch.deck.load_stamp if ch.deck.track is not None else None, None)
+                stamp = ch.deck.load_stamp if ch.deck.track is not None else None
+                dry = ch.deck.dry_block
+                if self.stem_dry and live[deck_id] and dry is not None:
+                    stems[deck_id] = (stamp, dry * np.float32(ch.deck.auto_gain), False)
+                else:
+                    stems[deck_id] = (stamp, None, False)
             if not live[deck_id]:
                 continue
             position = self.crossfader_positions.get(ch.pair_id if local else main_pair, 0.0)
@@ -445,7 +476,11 @@ class Mixer:
             if gain == 0.0:
                 continue
             if stem_sink is not None and local:
-                stems[deck_id] = (stems[deck_id][0], deck_blocks[deck_id] * np.float32(gain * self.master_gain))
+                stamp, samples, _ = stems[deck_id]
+                if self.stem_dry:
+                    stems[deck_id] = (stamp, samples, samples is not None)
+                else:
+                    stems[deck_id] = (stamp, deck_blocks[deck_id] * np.float32(gain * self.master_gain), True)
             if gain == 1.0:
                 acc += deck_blocks[deck_id]
             else:
@@ -675,11 +710,15 @@ class AudioEngine:
         self.stop_stems()
         return self.recorder.stop()
 
-    def start_stems(self, folder, describe):
-        """Also record every deck's track as its own file into `folder` (audio/stems.py). Started together
-        with start_recording(), so the positions in the files are positions in that recording."""
+    def start_stems(self, folder, describe, dry: bool = False):
+        """Also record every deck's track as its own file into `folder` (audio/stems.py), with the movements
+        of the mixer controls beside them. dry=True: the sound before GAIN / EQ / FILTER / FX / fader instead
+        of what reached the master. Started together with start_recording(), so the positions in the files
+        are positions in that recording."""
         self.stop_stems()
-        self.stems = StemRecorder(folder, self.samplerate, describe)
+        self.stems = StemRecorder(folder, self.samplerate, describe, dry=dry,
+                                  controls=lambda: self.mixer.control_snapshot(lambda d: describe(d)[0]))
+        self.mixer.stem_dry = dry
         self.mixer.stem_sink = self.stems.push
 
     def stop_stems(self):

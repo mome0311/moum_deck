@@ -1426,7 +1426,7 @@ class MainWindow(QMainWindow):
         folder = wav_path.with_name(wav_path.stem + " (decks)")
         try:
             free = stems.free_bytes(wav_path.parent)
-            self.audio_engine.start_stems(folder, self._deck_file_names)
+            self.audio_engine.start_stems(folder, self._deck_file_names, dry=self.settings.deck_files_dry)
         except (OSError, RuntimeError) as exc:      # the master recording goes on without them
             self._warn(tr("Recording"), tr("Could not start the separate deck files:\n{exc}", exc=exc))
             return

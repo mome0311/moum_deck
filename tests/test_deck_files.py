@@ -28,7 +28,8 @@ def _run(w, seconds, blocks_for):
     """Feed `seconds` of blocks: blocks_for(i) -> {deck: (stamp, samples|None)}; returns the new clock."""
     start = getattr(w, "_t", 0)
     for i in range(int(seconds * 100)):
-        w.handle(start + i * N, N, blocks_for(i))
+        w.handle(start + i * N, N, {d: (st, sm, sm is not None) if len(v) == 2 else v
+                                    for d, v in blocks_for(i).items() for st, sm in [v[:2]]})
     w._t = start + int(seconds * 100) * N
 
 
@@ -101,7 +102,7 @@ def test_a_writer_problem_never_reaches_the_caller(tmp_path):
 def test_the_threaded_recorder_writes_in_the_background(tmp_path):
     rec = StemRecorder(tmp_path / "d", SR, _names)
     for _ in range(200):
-        rec.push(N, {"1": (5, _block(0.2))})
+        rec.push(N, {"1": (5, _block(0.2), True)})
     rec.stop()
     assert rec.wait_closed(5)
     samples, _ = sf.read(str(next((tmp_path / "d").glob("*.wav"))))
@@ -181,3 +182,85 @@ def test_rec_with_the_setting_on_makes_the_deck_folder_and_off_does_not(qtbot, t
         w.usb_watcher.stop()
         w.audio_engine.close()
         w.library.close_all()
+
+
+# ---- step B: the dry files and the movements of the controls ------------------------------------
+
+def test_a_dry_file_that_never_reached_the_master_is_dropped_and_the_rest_are_marked_dry(tmp_path):
+    w = StemWriter(tmp_path / "d", SR, _names, dry=True)
+    # deck A: pre-listened only (fader down: not on air); deck B: 2 s on air, 1 s before that off air
+    _run(w, 1.0, lambda i: {"1": (1, _block(0.3), False), "2": (4, _block(0.2), False)})
+    _run(w, 2.0, lambda i: {"1": (1, _block(0.3), False), "2": (4, _block(0.2), True)})
+    w.finish()
+    names = [p.name for p in (tmp_path / "d").glob("*.wav")]
+    assert names == ["02_0-00-00_B_Second_dry.wav"], names
+    data = json.loads((tmp_path / "d" / "positions.json").read_text(encoding="utf-8"))
+    assert data["kind"] == "dry" and len(data["tracks"]) == 1
+    track = data["tracks"][0]
+    assert track["kind"] == "dry" and track["duration_sec"] == 3.0 and track["sound_sec"] == 2.0     # on air: 2 s
+    assert "units" in data["automation"] and data["automation"]["file"] == "automation.csv"
+
+
+def test_the_automation_log_records_changes_only(tmp_path):
+    state = {("A", "volume"): 0.8, ("A", "xfader_side"): "THRU", ("master", "gain"): 0.85}
+    log = stems.AutomationLog(tmp_path / "automation.csv", lambda: dict(state))
+    log.sample(0.0)
+    log.sample(0.05)                                   # nothing moved: no rows
+    state[("A", "volume")] = 0.5
+    state[("A", "xfader_side")] = "A"
+    log.sample(1.5)
+    state[("A", "volume")] = 0.50001                   # below the step: not a movement
+    log.sample(2.0)
+    log.close()
+    rows = (tmp_path / "automation.csv").read_text(encoding="utf-8").splitlines()
+    assert rows[0] == "time_sec,target,parameter,value"
+    assert len(rows) == 1 + 3 + 2
+    assert "1.500,A,volume,0.50000" in rows and "1.500,A,xfader_side,A" in rows
+
+
+def test_the_recorder_writes_the_automation_beside_the_files(tmp_path):
+    value = {"v": 0.1}
+    rec = StemRecorder(tmp_path / "d", SR, _names, controls=lambda: {("A", "volume"): value["v"]})
+    for i in range(100):
+        rec.push(N, {"1": (5, _block(0.2), True)})
+        if i == 50:
+            time.sleep(0.15)
+            value["v"] = 0.9
+    time.sleep(0.15)
+    rec.stop()
+    assert rec.wait_closed(5)
+    rows = (tmp_path / "d" / "automation.csv").read_text(encoding="utf-8").splitlines()[1:]
+    assert any(r.endswith("A,volume,0.10000") for r in rows) and any(r.endswith("A,volume,0.90000") for r in rows)
+
+
+def test_dry_engine_files_hold_the_sound_before_gain_eq_and_fader(tmp_path):
+    engine = _engine_with_two_decks()
+    mixer = engine.mixer
+    mixer.limiter_enabled = False
+    mixer.channels["1"].volume = 0.5                   # on air
+    mixer.channels["2"].volume = 0.0                   # fader down: pre-listened only
+    mixer.decks["1"].trim_gain = 0.25                  # GAIN down: the dry file must not follow it
+    mixer.decks["1"].eq.low_gain = -1.0
+    mixer.decks["1"].eq.update()
+    mixer.decks["1"].play_pause_toggle()
+    mixer.decks["2"].play_pause_toggle()
+    engine.start_stems(tmp_path / "d", lambda d: ("AB"[int(d) - 1], "t" + d, ""), dry=True)
+    for _ in range(100):
+        mixer.tick(512)
+    time.sleep(0.2)
+    engine.stop_stems()
+    files = list((tmp_path / "d").glob("*.wav"))
+    assert len(files) == 1 and files[0].name.endswith("_A_t1_dry.wav"), files          # B never reached the master
+    dry, _ = sf.read(str(files[0]), dtype="float32")
+    assert abs(dry).max() > 0.4                        # the 0.5 sine as read from the track, not x 0.25 x 0.5
+    rows = (tmp_path / "d" / "automation.csv").read_text(encoding="utf-8")
+    assert "A,volume,0.50000" in rows and "A,gain,0.25000" in rows and "A,eq_low,-1.00000" in rows
+    assert mixer.stem_dry is True
+
+
+def test_the_dry_setting_round_trips():
+    s = AppSettings()
+    assert s.deck_files_dry is False
+    s.deck_files_dry = True
+    s.save()
+    assert AppSettings.load().deck_files_dry is True

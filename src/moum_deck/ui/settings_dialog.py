@@ -570,10 +570,17 @@ class SettingsPage(QWidget):
         self.deck_files_segment.changed.connect(self._set_deck_files)
         rl.addLayout(hbox(label(tr("Also save each deck's tracks as separate files"), 15, 600), None,
                           self.deck_files_segment, spacing=12))
+        self.deck_files_kind = Segment(
+            [("mix", tr("As heard")), ("dry", tr("Dry"))], current="dry" if s.deck_files_dry else "mix",
+            groove=theme.WELL, item_height=30, px=14, pad=4, item_pad=22)
+        self.deck_files_kind.changed.connect(self._set_deck_files_kind)
+        rl.addLayout(hbox(label(tr("What the deck files hold"), 15, 600), None, self.deck_files_kind, spacing=12))
         deck_note = label(tr("For laying the mix out in a DAW such as Ableton Live. Next to the recording, a folder "
                              "\"(decks)\" gets one WAV per track and deck, in the sound that went into the master "
                              "(fader and crossfader included), with its start position in the name and in "
-                             "positions.json. Uses about 1.3 GB per hour per deck. The partner PC's decks are not "
+                             "positions.json. Dry: the sound before GAIN, EQ, FILTER, FX and the fader, so the mix can be "
+                             "done again in the DAW. The movements of the controls are saved as automation.csv "
+                             "in both cases. Uses about 1.3 GB per hour per deck. The partner PC's decks are not "
                              "included."), 14, 500, theme.MUTE)
         deck_note.setWordWrap(True)
         rl.addWidget(deck_note)
@@ -585,6 +592,9 @@ class SettingsPage(QWidget):
 
     def _set_deck_files(self, key: str):
         self.settings.export_deck_files = key == "on"
+
+    def _set_deck_files_kind(self, key: str):
+        self.settings.deck_files_dry = key == "dry"
 
     def _set_recording_dir(self, folder: str):
         self.settings.recording_dir = folder
