@@ -18,11 +18,14 @@ jobs:
             arch: intel
             uv_platform: x86_64-apple-darwin
             min_macos: "12.0"
-          - runner: macos-15
-            arch: arm64
-            uv_platform: aarch64-apple-darwin
-            # scipy's arm64 wheels contain binaries built for macOS 12.3 (their tag says 12.0)
-            min_macos: "12.3"
+          # Apple Silicon is switched off for now: GitHub did not assign a macos-15 runner for 15 minutes,
+          # three times in a row (run 51086302006), which kept v2.5.0 from being published. To switch it
+          # back on: uncomment this entry, and set auto-release.yml's checks back to two dmgs / three files.
+          # - runner: macos-15
+          #   arch: arm64
+          #   uv_platform: aarch64-apple-darwin
+          #   # scipy's arm64 wheels contain binaries built for macOS 12.3 (their tag says 12.0)
+          #   min_macos: "12.3"
     runs-on: ${{ matrix.runner }}
     env:
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.min_macos }}

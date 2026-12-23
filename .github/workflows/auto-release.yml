@@ -107,7 +107,8 @@ jobs:
           set -euo pipefail
           ls -lR assets
           [ "$(ls assets/*-Setup.exe | wc -l)" -eq 1 ] || { echo "::error::expected one Setup.exe"; exit 1; }
-          [ "$(ls assets/*.dmg | wc -l)" -eq 2 ] || { echo "::error::expected two dmgs (Intel and Apple Silicon)"; exit 1; }
+          # Apple Silicon is off for now (see mac-build.yml): one dmg. With it back on: -eq 2 (Intel and Apple Silicon)
+          [ "$(ls assets/*.dmg | wc -l)" -eq 1 ] || { echo "::error::expected one dmg (Intel)"; exit 1; }
 
       - name: Release notes from CHANGELOG.md
         run: |
@@ -142,7 +143,8 @@ jobs:
           RELEASE_ID="$id" bash .github/scripts/attach-to-draft-release.sh "$tag" assets/*-Setup.exe assets/*.dmg
           # never publish a release that is missing a file (the app offers a published release as an update)
           n=$(gh api "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq 'length')
-          [ "$n" -eq 3 ] || { echo "::error::release $id has $n files, expected 3 (Setup.exe and two dmgs): not publishing"; exit 1; }
+          # (Apple Silicon is off for now: 2 files. With it back on: 3, Setup.exe and two dmgs)
+          [ "$n" -eq 2 ] || { echo "::error::release $id has $n files, expected 2 (Setup.exe and the Intel dmg): not publishing"; exit 1; }
           # publish only now that every file is on it (the app's update check sees only published
           # releases); the tag v$VERSION is created on $GITHUB_SHA by this call
           gh api -X PATCH "repos/$GH_REPO/releases/$id" -F draft=false -f make_latest=true --jq .html_url
